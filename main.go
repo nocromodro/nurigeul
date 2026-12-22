@@ -42,7 +42,7 @@ import (
 
 const configPath = "config.json"
 
-var appVersion = "0.1"
+var appVersion = "0.9.0-beta.1"
 
 type Config struct {
 	NNTPServer      string `json:"nntp_server"`
@@ -281,6 +281,8 @@ func initDB() {
 		fatalExit("Errore creazione schema SQLite: %v", err)
 	}
 	_, _ = db.Exec("ALTER TABLE articles ADD COLUMN user_agent TEXT DEFAULT ''")
+	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_articles_group_num ON articles(group_name, number DESC)")
+	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_articles_group_read ON articles(group_name, read)")
 
 	var count int
 	db.QueryRow("SELECT COUNT(*) FROM subscriptions").Scan(&count)
@@ -960,7 +962,7 @@ func postArticle(group, from, subject, references, body string) error {
 	fmt.Fprintf(dw, "Subject: %s\r\n", encodedSubject)
 	fmt.Fprintf(dw, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
 	fmt.Fprintf(dw, "Message-ID: %s\r\n", generateMessageID())
-	fmt.Fprintf(dw, "User-Agent: nurigeul 0.1\r\n")
+	fmt.Fprintf(dw, "User-Agent: nurigeul 0.9.0-beta.1\r\n")
 	fmt.Fprintf(dw, "MIME-Version: 1.0\r\n")
 	fmt.Fprintf(dw, "Content-Type: text/plain; charset=UTF-8\r\n")
 	fmt.Fprintf(dw, "Content-Transfer-Encoding: 8bit\r\n")
@@ -1441,6 +1443,28 @@ const htmlTemplate = `<!DOCTYPE html>
 			});
 		}
 	</script>
+<script>
+(function() {
+  var pane = document.querySelector('.groups-pane');
+  if (!pane) return;
+  var key = 'nurigeul_groups_pane_w';
+  function isDesktop() { return window.matchMedia('(min-width: 901px)').matches; }
+  if (isDesktop()) {
+    var saved = parseInt(localStorage.getItem(key) || '', 10);
+    if (!isNaN(saved) && saved >= 240 && saved <= 460) {
+      pane.style.width = saved + 'px';
+    }
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    var ro = new ResizeObserver(function() {
+      if (!isDesktop()) { pane.style.width = ''; return; }
+      var w = Math.round(pane.getBoundingClientRect().width);
+      if (w >= 240 && w <= 460) localStorage.setItem(key, String(w));
+    });
+    ro.observe(pane);
+  }
+})();
+</script>
 </body>
 </html>`
 

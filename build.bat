@@ -1,6 +1,6 @@
 @echo off
-set VERSION=0.1
-echo Scaricamento dipendenze Go per Nurigeul...
+set VERSION=0.9.0-beta.1
+echo Scaricamento dipendenze Go per nurigeul...
 go mod download
 if %errorlevel% neq 0 (
     echo Errore durante go mod download!
@@ -14,7 +14,7 @@ echo Compilazione per Windows (amd64)...
 set CGO_ENABLED=0
 set GOOS=windows
 set GOARCH=amd64
-go build -mod=readonly -ldflags="-s -w -X main.appVersion=%VERSION%" -o dist
+go build -trimpath -ldflags="-s -w" -mod=readonly -ldflags="-s -w -X main.appVersion=%VERSION%" -o dist
 urigeul.exe .
 if %errorlevel% neq 0 (
     echo Errore durante la compilazione!
