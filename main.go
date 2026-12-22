@@ -68,6 +68,7 @@ type Article struct {
 	Number     int
 	MessageID  string
 	References string
+	UserAgent  string
 	Subject    string
 	Author     string
 	Date       string
@@ -279,6 +280,7 @@ func initDB() {
 	if _, err := db.Exec(schema); err != nil {
 		fatalExit("Errore creazione schema SQLite: %v", err)
 	}
+	_, _ = db.Exec("ALTER TABLE articles ADD COLUMN user_agent TEXT DEFAULT ''")
 
 	var count int
 	db.QueryRow("SELECT COUNT(*) FROM subscriptions").Scan(&count)
@@ -719,6 +721,31 @@ func decodeBodyPart(r io.Reader, contentType, transferEncoding string) string {
 	return text
 }
 
+func extractUserAgentHeader(h mail.Header, rawMsg string) string {
+	for _, key := range []string{"User-Agent", "X-Newsreader", "X-Mailer"} {
+		if v := strings.TrimSpace(h.Get(key)); v != "" {
+			return decodeHeader(v)
+		}
+	}
+	// Fallback su righe grezze dell'header (es. folding o varianti non standard)
+	for _, line := range strings.Split(rawMsg, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			break
+		}
+		lower := strings.ToLower(line)
+		for _, prefix := range []string{"user-agent:", "x-newsreader:", "x-mailer:"} {
+			if strings.HasPrefix(lower, prefix) {
+				val := strings.TrimSpace(line[len(prefix):])
+				if val != "" {
+					return decodeHeader(val)
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func extractReadableBody(msg *mail.Message) string {
 	ct := msg.Header.Get("Content-Type")
 	cte := msg.Header.Get("Content-Transfer-Encoding")
@@ -790,14 +817,14 @@ func getArticle(group string, number int) (*Article, error) {
 	var art Article
 	var cachedBody sql.NullString
 	err := db.QueryRow(`
-		SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, body, read 
+		SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), COALESCE(user_agent,''), subject, author, date, body, read 
 		FROM articles WHERE group_name = ? AND number = ?`, group, number).
-		Scan(&art.Number, &art.MessageID, &art.References, &art.Subject, &art.Author, &art.Date, &cachedBody, &art.Read)
+		Scan(&art.Number, &art.MessageID, &art.References, &art.UserAgent, &art.Subject, &art.Author, &art.Date, &cachedBody, &art.Read)
 	if err != nil {
 		return nil, err
 	}
 
-	if cachedBody.Valid && cachedBody.String != "" {
+	if cachedBody.Valid && cachedBody.String != "" && art.UserAgent != "" {
 		db.Exec("UPDATE articles SET read = 1 WHERE group_name = ? AND number = ?", group, number)
 		art.Body = cachedBody.String
 		art.Read = true
@@ -849,10 +876,12 @@ func getArticle(group string, number int) (*Article, error) {
 		return &art, nil
 	}
 
+	ua := extractUserAgentHeader(msg.Header, rawMsg)
+	art.UserAgent = ua
 	art.Body = extractReadableBody(msg)
 	art.Read = true
 
-	db.Exec("UPDATE articles SET body = ?, read = 1 WHERE group_name = ? AND number = ?", art.Body, group, number)
+	db.Exec("UPDATE articles SET body = ?, user_agent = ?, read = 1 WHERE group_name = ? AND number = ?", art.Body, art.UserAgent, group, number)
 	return &art, nil
 }
 
@@ -931,7 +960,7 @@ func postArticle(group, from, subject, references, body string) error {
 	fmt.Fprintf(dw, "Subject: %s\r\n", encodedSubject)
 	fmt.Fprintf(dw, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
 	fmt.Fprintf(dw, "Message-ID: %s\r\n", generateMessageID())
-	fmt.Fprintf(dw, "User-Agent: Nurigeul/%s\r\n", appVersion)
+	fmt.Fprintf(dw, "User-Agent: nurigeul 0.1\r\n")
 	fmt.Fprintf(dw, "MIME-Version: 1.0\r\n")
 	fmt.Fprintf(dw, "Content-Type: text/plain; charset=UTF-8\r\n")
 	fmt.Fprintf(dw, "Content-Transfer-Encoding: 8bit\r\n")
@@ -1153,10 +1182,10 @@ const htmlTemplate = `<!DOCTYPE html>
 			<form method="POST" action="/config" style="display:flex;flex-direction:column;gap:12px;max-width:600px;">
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
 					Server NNTP (host:porta)
-					<input type="text" name="nntp_server" value="{{.Config.NNTPServer}}" required style="padding:8px;border:1px solid #d1d5db;border-radius:6px;">
+					<input type="text" id="nntp-server-input" name="nntp_server" value="{{.Config.NNTPServer}}" required style="padding:8px;border:1px solid #d1d5db;border-radius:6px;">
 				</label>
 				<label style="display:flex;align-items:center;gap:8px;font-weight:600;">
-					<input type="checkbox" name="use_tls" value="1" {{if .Config.UseTLS}}checked{{end}}>
+					<input type="checkbox" id="use-tls-checkbox" name="use_tls" value="1" {{if .Config.UseTLS}}checked{{end}}>
 					Usa TLS
 				</label>
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
@@ -1252,6 +1281,7 @@ const htmlTemplate = `<!DOCTYPE html>
 				<div><strong>Subject:</strong> {{.SelectedArticle.Subject}}</div>
 				<div><strong>Date:</strong> {{.SelectedArticle.Date}}</div>
 				<div><strong>Message-ID:</strong> {{if .SelectedArticle.MessageID}}{{.SelectedArticle.MessageID}}{{else}}(non disponibile){{end}}</div>
+				<div><strong>User-Agent:</strong> {{if .SelectedArticle.UserAgent}}{{.SelectedArticle.UserAgent}}{{else}}(non disponibile){{end}}</div>
 				{{if .SelectedArticle.References}}<div><strong>References:</strong> {{.SelectedArticle.References}}</div>{{end}}
 			</div>
 			<pre>{{.SelectedArticle.Body}}</pre>
@@ -1391,6 +1421,22 @@ const htmlTemplate = `<!DOCTYPE html>
 				});
 			} catch (e) {}
 		}, 30000);
+		const tlsCheckbox = document.getElementById('use-tls-checkbox');
+		const nntpServerInput = document.getElementById('nntp-server-input');
+		if (tlsCheckbox && nntpServerInput) {
+			tlsCheckbox.addEventListener('change', () => {
+				const val = nntpServerInput.value.trim();
+				if (!val) return;
+				const targetPort = tlsCheckbox.checked ? '563' : '119';
+				if (val.endsWith(':119') && tlsCheckbox.checked) {
+					nntpServerInput.value = val.slice(0, -4) + ':563';
+				} else if (val.endsWith(':563') && !tlsCheckbox.checked) {
+					nntpServerInput.value = val.slice(0, -4) + ':119';
+				} else if (!val.includes(':')) {
+					nntpServerInput.value = val + ':' + targetPort;
+				}
+			});
+		}
 	</script>
 </body>
 </html>`
