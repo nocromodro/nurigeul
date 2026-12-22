@@ -80,13 +80,13 @@ func TestBuildThreadedListOrder(t *testing.T) {
 }
 
 func TestNormalizeNNTPAddr(t *testing.T) {
-	if got := normalizeNNTPAddr("news.example.com:119", true); got != "news.example.com:563" {
+	if got := normalizeNNTPAddr("news.nurigeul.invalid:119", true); got != "news.nurigeul.invalid:563" {
 		t.Fatalf("expected :563, got %q", got)
 	}
-	if got := normalizeNNTPAddr("news.example.com:563", false); got != "news.example.com:119" {
+	if got := normalizeNNTPAddr("news.nurigeul.invalid:563", false); got != "news.nurigeul.invalid:119" {
 		t.Fatalf("expected :119, got %q", got)
 	}
-	if got := normalizeNNTPAddr("news.example.com", true); got != "news.example.com:563" {
+	if got := normalizeNNTPAddr("news.nurigeul.invalid", true); got != "news.nurigeul.invalid:563" {
 		t.Fatalf("expected default :563, got %q", got)
 	}
 }

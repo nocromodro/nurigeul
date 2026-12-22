@@ -1,10 +1,10 @@
 {
-  "nntp_server": "news.php.net:119",
+  "nntp_server": "news.nurigeul.invalid:119",
   "use_tls": false,
   "nntp_user": "",
   "nntp_pass": "",
-  "default_from": "Utente Nurigeul <utente@example.com>",
-  "signature": "",
+  "default_from": "Utente nurigeul <utente@example.com>",
+  "signature": "inviato da nurigeul newsreader",
   "db_path": "nurigeul.db",
   "listen_addr": "127.0.0.1:8080",
   "sync_interval_sec": 120,

@@ -120,11 +120,11 @@ func fatalExit(format string, args ...any) {
 
 func loadConfig(path string) Config {
 	defaultCfg := Config{
-		NNTPServer:      "news.php.net:119",
+		NNTPServer:      "news.nurigeul.invalid:119",
 		UseTLS:          false,
 		NNTPUser:        "",
 		NNTPPass:        "",
-		DefaultFrom:     "Utente Nurigeul <utente@example.com>",
+		DefaultFrom:     "Utente nurigeul <utente@example.com>",
 		Signature:       "",
 		DBPath:          "nurigeul.db",
 		ListenAddr:      "127.0.0.1:8080",
@@ -998,7 +998,7 @@ const htmlTemplate = `<!DOCTYPE html>
 <head>
 	<meta charset="UTF-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<title>Nurigeul (누리글) • NNTP Web Reader</title>
+	<title>nurigeul (누리글) • NNTP Web Reader</title>
 	<style>
 		:root {
 			--beos-bg: #d8d8d8;
@@ -1017,7 +1017,7 @@ const htmlTemplate = `<!DOCTYPE html>
 		}
 		* { box-sizing: border-box; }
 		body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; display: flex; height: 100vh; color: var(--beos-ink); background: var(--beos-bg); overflow: hidden; }
-		.groups-pane { width: 225px; background: var(--beos-panel); color: var(--beos-ink); display: flex; flex-direction: column; flex-shrink: 0; border-right: 1px solid var(--beos-border); }
+		.groups-pane { width: 310px; min-width: 240px; max-width: 460px; resize: horizontal; overflow: hidden; background: var(--beos-panel); color: var(--beos-ink); display: flex; flex-direction: column; flex-shrink: 0; border-right: 1px solid var(--beos-border); }
 		.groups-header { padding: 11px 14px; font-weight: 700; background: var(--beos-title); color: #ffffff; font-size: 1.0em; letter-spacing: 0.3px; display: flex; align-items: baseline; gap: 6px; border-bottom: 1px solid var(--beos-title-dark); }
 		.groups-header span { font-size: 0.8em; font-weight: 500; color: var(--beos-accent); }
 		.sync-status { padding: 7px 14px; background: var(--beos-bg); color: var(--beos-muted); font-size: 0.75em; border-top: 1px solid var(--beos-border); }
@@ -1069,6 +1069,8 @@ const htmlTemplate = `<!DOCTYPE html>
 
 		.content-pane { flex: 1; padding: 22px; overflow-y: auto; background: var(--beos-surface); }
 		.msg-header { border-bottom: 1px solid var(--beos-border); padding-bottom: 14px; margin-bottom: 18px; display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+		.actions-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; flex-shrink: 0; }
+		.actions-row .btn { padding: 4px 8px; font-size: 0.78em; white-space: nowrap; }
 		.msg-header h2 { margin: 0 0 8px 0; font-size: 1.22em; color: var(--beos-title-dark); }
 		pre { white-space: pre-wrap; word-wrap: break-word; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.91em; line-height: 1.55; color: var(--beos-ink); }
 		.alert { padding: 11px 14px; font-size: 0.9em; margin-bottom: 14px; border-radius: 2px; border: 1px solid var(--beos-border); }
@@ -1091,13 +1093,14 @@ const htmlTemplate = `<!DOCTYPE html>
 			body.view-content .content-pane { display: block; padding: 16px; }
 			.mobile-back { display: inline-flex; }
 			.msg-header { flex-direction: column; }
-			.msg-header .actions-row { display: flex; gap: 8px; width: 100%; margin-top: 8px; }
+			.msg-header .actions-row { display: flex; flex-direction: row; flex-wrap: nowrap; align-items: center; justify-content: flex-end; gap: 6px; width: auto; margin-top: 6px; }
+			.msg-header .actions-row .btn { padding: 4px 7px; font-size: 0.74em; white-space: nowrap; }
 		}
 	</style>
 </head>
 <body class="view-{{.MobileView}}">
 	<div class="groups-pane">
-		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nuri(geul) NNTP newsreader</span><div style="display:flex;align-items:center;gap:10px;"><a href="https://github.com/nocromodro/nurigeul" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
+		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nurigeul <span>누리글</span></span><div style="display:flex;align-items:center;gap:10px;"><a href="https://__nurigeul_REPO_SLUG__" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
 		<div class="group-list" id="group-list">
 			{{range .Groups}}
 			<a class="group-item {{if eq .Name $.CurrentGroup}}active{{end}}" href="/?group={{.Name}}" data-group="{{.Name}}">
@@ -1269,7 +1272,7 @@ const htmlTemplate = `<!DOCTYPE html>
 					<div class="meta">Da: <strong>{{.SelectedArticle.Author}}</strong> • Data: {{.SelectedArticle.Date}}</div>
 				</div>
 				<div class="actions-row">
-					<a class="btn mobile-back" style="background:#6b7280; padding:8px 14px;" href="/?group={{.CurrentGroup}}">← Discussioni</a>
+					<a class="btn mobile-back" style="background:#6b7280;" href="/?group={{.CurrentGroup}}">← Discussioni</a>
 					<button type="button" class="btn" id="toggle-headers-btn" onclick="toggleMessageHeaders()">Mostra header</button>
 					<a class="btn btn-primary" href="/?group={{.CurrentGroup}}&reply={{.SelectedArticle.Number}}">Rispondi</a>
 				</div>
@@ -1287,7 +1290,7 @@ const htmlTemplate = `<!DOCTYPE html>
 			<pre>{{.SelectedArticle.Body}}</pre>
 
 		{{else}}
-			<p style="color:#6b7280;">Benvenuto su <strong>nuri(geul) NNTP newsreader</strong>. Scegli un newsgroup nella colonna a sinistra o seleziona una discussione per leggerla.</p>
+			<p style="color:#6b7280;">Benvenuto su <strong>nurigeul NNTP newsreader</strong>. Scegli un newsgroup nella colonna a sinistra o seleziona una discussione per leggerla.</p>
 		{{end}}
 	</div>
 
@@ -1737,7 +1740,7 @@ func main() {
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
-		fatalExit("Impossibile avviare Nurigeul su %s (porta già in uso?): %v", cfg.ListenAddr, err)
+		fatalExit("Impossibile avviare nurigeul su %s (porta già in uso?): %v", cfg.ListenAddr, err)
 	}
 
 	srv := &http.Server{
@@ -1751,7 +1754,7 @@ func main() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		<-sigCh
-		log.Println("Spegnimento di Nurigeul in corso...")
+		log.Println("Spegnimento di nurigeul in corso...")
 		cancel()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
@@ -1759,7 +1762,7 @@ func main() {
 	}()
 
 	targetURL := browserURLFromAddr(cfg.ListenAddr)
-	fmt.Printf("Nurigeul (누리글) v%s avviato su %s (server NNTP: %s)\n", appVersion, targetURL, cfg.NNTPServer)
+	fmt.Printf("nurigeul (누리글) v%s avviato su %s (server NNTP: %s)\n", appVersion, targetURL, cfg.NNTPServer)
 
 	if cfg.OpenBrowser {
 		go func() {
