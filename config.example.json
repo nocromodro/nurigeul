@@ -1,0 +1,12 @@
+{
+  "nntp_server": "news.php.net:119",
+  "use_tls": false,
+  "nntp_user": "",
+  "nntp_pass": "",
+  "default_from": "Utente Nurigeul <utente@example.com>",
+  "signature": "",
+  "db_path": "nurigeul.db",
+  "listen_addr": "127.0.0.1:8080",
+  "sync_interval_sec": 120,
+  "open_browser": true
+}
