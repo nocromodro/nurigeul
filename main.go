@@ -1102,7 +1102,7 @@ const htmlTemplate = `<!DOCTYPE html>
 </head>
 <body class="view-{{.MobileView}}">
 	<div class="groups-pane">
-		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nurigeul <span>누리글</span></span><div style="display:flex;align-items:center;gap:10px;"><a href="https://__nurigeul_REPO_SLUG__" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
+		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nurigeul <span>누리글</span></span><div style="display:flex;align-items:center;gap:10px;"><a href="https://github.com/nocromodro/nurigeul.git" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
 		<div class="group-list" id="group-list">
 			{{range .Groups}}
 			<a class="group-item {{if eq .Name $.CurrentGroup}}active{{end}}" href="/?group={{.Name}}" data-group="{{.Name}}">

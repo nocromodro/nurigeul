@@ -1,5 +1,16 @@
 @echo off
 set VERSION=0.9.0-beta.1
+
+if not exist go.sum (
+    echo go.sum mancante, eseguo go mod tidy...
+    go mod tidy
+    if %errorlevel% neq 0 (
+        echo Errore durante go mod tidy!
+        pause
+        exit /b %errorlevel%
+    )
+)
+
 echo Scaricamento dipendenze Go per nurigeul...
 go mod download
 if %errorlevel% neq 0 (
@@ -14,8 +25,7 @@ echo Compilazione per Windows (amd64)...
 set CGO_ENABLED=0
 set GOOS=windows
 set GOARCH=amd64
-go build -trimpath -ldflags="-s -w" -mod=readonly -ldflags="-s -w -X main.appVersion=%VERSION%" -o dist
-urigeul.exe .
+go build -trimpath -mod=readonly -ldflags="-s -w -X main.appVersion=%VERSION%" -o dist\nurigeul.exe .
 if %errorlevel% neq 0 (
     echo Errore durante la compilazione!
     pause
@@ -23,6 +33,5 @@ if %errorlevel% neq 0 (
 )
 
 copy config.example.json dist\ >nul
-echo Fatto! Eseguibile pronto in dist
-urigeul.exe
+echo Fatto! Eseguibile pronto in dist\nurigeul.exe
 pause

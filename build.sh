@@ -3,22 +3,27 @@ set -e
 
 VERSION="${VERSION:-0.9.0-beta.1}"
 
+if [ ! -f go.sum ]; then
+  echo "go.sum mancante, eseguo go mod tidy..."
+  go mod tidy
+fi
+
 echo "Scaricamento dipendenze Go per nurigeul..."
 go mod download
 
 mkdir -p dist
 
 echo "Compilazione per Linux (amd64)..."
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-linux-amd64 .
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-linux-amd64 .
 
 echo "Compilazione per Raspberry Pi / Linux ARM64..."
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-linux-arm64 .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-linux-arm64 .
 
 echo "Compilazione per Windows (amd64)..."
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-windows-amd64.exe .
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-windows-amd64.exe .
 
 echo "Compilazione per macOS (Apple Silicon arm64)..."
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-darwin-arm64 .
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-darwin-arm64 .
 
 cp config.example.json dist/
 echo "Fatto! Eseguibili nurigeul v${VERSION} pronti nella cartella dist/"
