@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -42,7 +43,14 @@ import (
 
 const configPath = "config.json"
 
-var appVersion = "0.9.1"
+var (
+	appVersion = "0.9.2"
+	appRepoURL = "https://github.com/nocromodro/nurigeul.git"
+)
+
+func appUserAgent() string {
+	return "nurigeul " + appVersion
+}
 
 type Config struct {
 	NNTPServer      string `json:"nntp_server"`
@@ -85,11 +93,13 @@ type PageData struct {
 	SearchQuery     string
 	Articles        []Article
 	SelectedArticle *Article
+	SelectedKilled  bool
 	ComposeMode     bool
 	ConfigMode      bool
 	Config          Config
 	KillfileText    string
 	Version         string
+	RepoURL         string
 	ReplyTo         *Article
 	QuotedBody      string
 	LastSyncTime    string
@@ -100,6 +110,7 @@ type PageData struct {
 
 var (
 	cfgMu        sync.RWMutex
+	cfgWriteMu   sync.Mutex
 	cfg          Config
 	db           *sql.DB
 	nntpMu       sync.Mutex
@@ -191,7 +202,56 @@ func saveConfig(path string, c Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0600)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(dir, ".nurigeul-cfg-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := tmpFile.Write(raw); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func isMineAuthor(author, defaultFrom string) bool {
+	a := strings.ToLower(strings.TrimSpace(author))
+	d := strings.ToLower(strings.TrimSpace(defaultFrom))
+	if a == "" || d == "" {
+		return false
+	}
+	if a == d {
+		return true
+	}
+	dEmail := extractEmailAddr(d)
+	if dEmail != "" && strings.Contains(a, dEmail) {
+		return true
+	}
+	return false
 }
 
 func openSystemBrowser(targetURL string) {
@@ -269,15 +329,26 @@ func isKilledAuthor(author string, killfile []string) bool {
 	}
 	a := strings.ToLower(strings.TrimSpace(author))
 	aEmail := extractEmailAddr(author)
+	// Parte "nome visualizzato" prima di <email>, se presente
+	aName := a
+	if idx := strings.IndexByte(a, '<'); idx >= 0 {
+		aName = strings.TrimSpace(a[:idx])
+	}
 	for _, entry := range killfile {
 		e := strings.ToLower(strings.TrimSpace(entry))
 		if e == "" {
 			continue
 		}
-		if a == e || strings.Contains(a, e) {
+		if a == e {
 			return true
 		}
-		if aEmail != "" && aEmail == e {
+		if strings.Contains(e, "@") {
+			if aEmail != "" && aEmail == e {
+				return true
+			}
+			continue
+		}
+		if aName != "" && strings.Contains(aName, e) {
 			return true
 		}
 	}
@@ -633,11 +704,14 @@ func startBackgroundSync(ctx context.Context) {
 }
 
 func getSubscriptions() []GroupInfo {
+	cfgMu.RLock()
+	killfile := append([]string(nil), cfg.Killfile...)
+	cfgMu.RUnlock()
+
 	rows, err := db.Query(`
-		SELECT s.group_name, COUNT(CASE WHEN a.read = 0 THEN 1 END)
+		SELECT s.group_name, COALESCE(a.author, ''), a.read
 		FROM subscriptions s
 		LEFT JOIN articles a ON s.group_name = a.group_name
-		GROUP BY s.group_name
 		ORDER BY s.group_name ASC`)
 	if err != nil {
 		return nil
@@ -645,10 +719,22 @@ func getSubscriptions() []GroupInfo {
 	defer rows.Close()
 
 	var groups []GroupInfo
+	indexByName := make(map[string]int)
 	for rows.Next() {
-		var g GroupInfo
-		rows.Scan(&g.Name, &g.UnreadCount)
-		groups = append(groups, g)
+		var name, author string
+		var read sql.NullInt64
+		if err := rows.Scan(&name, &author, &read); err != nil {
+			continue
+		}
+		idx, ok := indexByName[name]
+		if !ok {
+			idx = len(groups)
+			indexByName[name] = idx
+			groups = append(groups, GroupInfo{Name: name})
+		}
+		if read.Valid && read.Int64 == 0 && !isKilledAuthor(author, killfile) {
+			groups[idx].UnreadCount++
+		}
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("[DB] Errore iterazione sottoscrizioni: %v", err)
@@ -1013,7 +1099,7 @@ func postArticle(group, from, subject, references, body string) error {
 	fmt.Fprintf(dw, "Subject: %s\r\n", encodedSubject)
 	fmt.Fprintf(dw, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
 	fmt.Fprintf(dw, "Message-ID: %s\r\n", generateMessageID())
-	fmt.Fprintf(dw, "User-Agent: nurigeul 0.9.1\r\n")
+	fmt.Fprintf(dw, "User-Agent: %s\r\n", appUserAgent())
 	fmt.Fprintf(dw, "MIME-Version: 1.0\r\n")
 	fmt.Fprintf(dw, "Content-Type: text/plain; charset=UTF-8\r\n")
 	fmt.Fprintf(dw, "Content-Transfer-Encoding: 8bit\r\n")
@@ -1131,7 +1217,8 @@ const htmlTemplate = `<!DOCTYPE html>
 		.actions-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; flex-shrink: 0; }
 		.actions-row .btn { padding: 4px 8px; font-size: 0.78em; white-space: nowrap; }
 		.btn-kill { background: #2c2c2c; color: #f5f5f5; border-color: #111111; font-size: 0.9em; line-height: 1; }
-		.btn-kill:hover { background: #8f1d1d; border-color: #5c1010; color: #ffffff; }
+		.btn-kill:hover:not(:disabled) { background: #8f1d1d; border-color: #5c1010; color: #ffffff; }
+		.btn-kill.killed, .btn-kill:disabled { background: #5c1010; border-color: #3d0909; color: #f3c6c6; opacity: 0.75; cursor: default; }
 		.msg-header h2 { margin: 0 0 8px 0; font-size: 1.22em; color: var(--beos-title-dark); }
 		pre { white-space: pre-wrap; word-wrap: break-word; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.91em; line-height: 1.55; color: var(--beos-ink); }
 		.alert { padding: 11px 14px; font-size: 0.9em; margin-bottom: 14px; border-radius: 2px; border: 1px solid var(--beos-border); }
@@ -1161,7 +1248,7 @@ const htmlTemplate = `<!DOCTYPE html>
 </head>
 <body class="view-{{.MobileView}}">
 	<div class="groups-pane">
-		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nurigeul <span>누리글</span> <span style="font-size:0.72em;opacity:0.85;font-weight:400;margin-left:4px;">v{{.Version}}</span></span><div style="display:flex;align-items:center;gap:10px;"><a href="https://github.com/nocromodro/nurigeul.git" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
+		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nurigeul <span>누리글</span> <span style="font-size:0.72em;opacity:0.85;font-weight:400;margin-left:4px;">v{{.Version}}</span></span><div style="display:flex;align-items:center;gap:10px;"><a href="{{.RepoURL}}" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
 		<div class="group-list" id="group-list">
 			{{range .Groups}}
 			<a class="group-item {{if eq .Name $.CurrentGroup}}active{{end}}" href="/?group={{.Name}}" data-group="{{.Name}}">
@@ -1342,7 +1429,11 @@ const htmlTemplate = `<!DOCTYPE html>
 					<form method="POST" action="/kill" style="display:inline;margin:0;" onsubmit="return confirm('Nascondere tutti i messaggi di questo utente (killfile)?');">
 						<input type="hidden" name="group" value="{{.CurrentGroup}}">
 						<input type="hidden" name="author" value="{{.SelectedArticle.Author}}">
+						{{if .SelectedKilled}}
+						<button type="submit" class="btn btn-kill killed" disabled title="Utente già nel killfile">☠ Già nascosto</button>
+						{{else}}
 						<button type="submit" class="btn btn-kill" title="Nascondi utente (killfile)">☠</button>
+						{{end}}
 					</form>
 					<a class="btn btn-primary" href="/?group={{.CurrentGroup}}&reply={{.SelectedArticle.Number}}">Rispondi</a>
 				</div>
@@ -1552,30 +1643,7 @@ func main() {
 		"indent": func(depth int) int {
 			return 15 + (depth * 18)
 		},
-		"isMine": func(author, defaultFrom string) bool {
-			a := strings.ToLower(strings.TrimSpace(author))
-			d := strings.ToLower(strings.TrimSpace(defaultFrom))
-			if a == "" || d == "" {
-				return false
-			}
-			if a == d {
-				return true
-			}
-			// Confronta anche l'indirizzo email dentro <...>
-			extractEmail := func(s string) string {
-				if start := strings.IndexByte(s, '<'); start >= 0 {
-					if end := strings.IndexByte(s[start+1:], '>'); end >= 0 {
-						return strings.TrimSpace(s[start+1 : start+1+end])
-					}
-				}
-				return ""
-			}
-			dEmail := extractEmail(d)
-			if dEmail != "" && strings.Contains(a, dEmail) {
-				return true
-			}
-			return false
-		},
+		"isMine": isMineAuthor,
 	}
 	tmpl := template.Must(template.New("index").Funcs(funcMap).Parse(htmlTemplate))
 
@@ -1678,7 +1746,9 @@ func main() {
 		}
 
 		time.Sleep(500 * time.Millisecond)
-		syncGroup(group)
+		if err := syncGroup(group); err != nil {
+			log.Printf("[SYNC] group=%s op=subscribe time=%s err=%v", group, time.Now().Format(time.RFC3339), err)
+		}
 		http.Redirect(w, r, "/?group="+url.QueryEscape(group)+"&msg_ok="+url.QueryEscape("Messaggio pubblicato con successo!"), http.StatusSeeOther)
 	})
 
@@ -1697,10 +1767,10 @@ func main() {
 		if entry == "" {
 			entry = author
 		}
+		cfgWriteMu.Lock()
 		cfgMu.RLock()
-		currentCfg := cfg
+		updated := cfg
 		cfgMu.RUnlock()
-		updated := currentCfg
 		exists := false
 		for _, k := range updated.Killfile {
 			if strings.EqualFold(strings.TrimSpace(k), entry) {
@@ -1709,13 +1779,16 @@ func main() {
 			}
 		}
 		if !exists {
-			updated.Killfile = append(updated.Killfile, entry)
+			updated.Killfile = append(append([]string(nil), updated.Killfile...), entry)
 			if err := saveConfig(configPath, updated); err != nil {
+				log.Printf("[CONFIG] op=killfile group=%s entry=%q path=%s time=%s err=%v", group, entry, configPath, time.Now().Format(time.RFC3339), err)
+				cfgWriteMu.Unlock()
 				http.Redirect(w, r, "/?group="+url.QueryEscape(group)+"&err="+url.QueryEscape("Errore salvataggio killfile: "+err.Error()), http.StatusSeeOther)
 				return
 			}
 			setConfig(updated)
 		}
+		cfgWriteMu.Unlock()
 		msgOk := fmt.Sprintf("Utente aggiunto al killfile: %s", entry)
 		http.Redirect(w, r, "/?group="+url.QueryEscape(group)+"&msg_ok="+url.QueryEscape(msgOk), http.StatusSeeOther)
 	})
@@ -1756,11 +1829,15 @@ func main() {
 			http.Redirect(w, r, "/?config=1&err="+url.QueryEscape("Server, Mittente, DB e Indirizzo ascolto sono obbligatori"), http.StatusSeeOther)
 			return
 		}
+		cfgWriteMu.Lock()
 		if err := saveConfig(configPath, updated); err != nil {
+			log.Printf("[CONFIG] op=save path=%s time=%s err=%v", configPath, time.Now().Format(time.RFC3339), err)
+			cfgWriteMu.Unlock()
 			http.Redirect(w, r, "/?config=1&err="+url.QueryEscape("Errore salvataggio config.json: "+err.Error()), http.StatusSeeOther)
 			return
 		}
 		setConfig(updated)
+		cfgWriteMu.Unlock()
 		if updated.KeepArticles > 0 {
 			for _, g := range getSubscriptions() {
 				pruneGroupArticles(g.Name, updated.KeepArticles)
@@ -1804,6 +1881,7 @@ func main() {
 			Config:       cfg,
 			KillfileText: strings.Join(cfg.Killfile, "\n"),
 			Version:      appVersion,
+			RepoURL:      appRepoURL,
 			SearchQuery:  searchQuery,
 			LastSyncTime: tStr,
 			MobileView:   mobileView,
@@ -1814,6 +1892,7 @@ func main() {
 		if currentGroup != "" {
 			if r.URL.Query().Get("sync") == "1" {
 				if err := syncGroup(currentGroup); err != nil {
+					log.Printf("[SYNC] group=%s op=manual_refresh time=%s err=%v", currentGroup, time.Now().Format(time.RFC3339), err)
 					data.Error = fmt.Sprintf("Errore aggiornamento: %v", err)
 				} else {
 					syncStateMu.Lock()
@@ -1843,9 +1922,14 @@ func main() {
 				if num, err := strconv.Atoi(msgParam); err == nil {
 					art, err := getArticle(currentGroup, num)
 					if err != nil {
+						log.Printf("[ARTICLE] group=%s msg=%s op=read time=%s err=%v", currentGroup, msgParam, time.Now().Format(time.RFC3339), err)
 						data.Error = fmt.Sprintf("Errore lettura articolo: %v", err)
 					} else {
 						data.SelectedArticle = art
+						cfgMu.RLock()
+						killSnap := append([]string(nil), cfg.Killfile...)
+						cfgMu.RUnlock()
+						data.SelectedKilled = isKilledAuthor(art.Author, killSnap)
 						data.Groups = getSubscriptions()
 						data.MobileView = "content"
 					}
@@ -1875,11 +1959,14 @@ func main() {
 					FROM articles WHERE group_name = ?`, currentGroup)
 			}
 			if err == nil {
+				cfgMu.RLock()
+				killfile := append([]string(nil), cfg.Killfile...)
+				cfgMu.RUnlock()
 				var flat []Article
 				for rows.Next() {
 					var a Article
 					if err := rows.Scan(&a.Number, &a.MessageID, &a.References, &a.Subject, &a.Author, &a.Date, &a.Read); err == nil {
-						if isKilledAuthor(a.Author, cfg.Killfile) {
+						if isKilledAuthor(a.Author, killfile) {
 							continue
 						}
 						flat = append(flat, a)

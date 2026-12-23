@@ -1,7 +1,12 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"net/mail"
+	"os"
+	"path/filepath"
+	"sync"
 	"strings"
 	"testing"
 )
@@ -88,5 +93,132 @@ func TestNormalizeNNTPAddr(t *testing.T) {
 	}
 	if got := normalizeNNTPAddr("news.nurigeul.invalid", true); got != "news.nurigeul.invalid:563" {
 		t.Fatalf("expected default :563, got %q", got)
+	}
+}
+
+func TestIsMineAuthor(t *testing.T) {
+	defaultFrom := "Mario Rossi <mario@example.com>"
+	if !isMineAuthor("Mario Rossi <mario@example.com>", defaultFrom) {
+		t.Fatal("expected exact match to return true")
+	}
+	if !isMineAuthor("M. Rossi <MARIO@EXAMPLE.COM>", defaultFrom) {
+		t.Fatal("expected case-insensitive email match to return true")
+	}
+	if isMineAuthor("Luigi Bianchi <luigi@example.com>", defaultFrom) {
+		t.Fatal("expected different author to return false")
+	}
+}
+
+func TestIsKilledAuthor(t *testing.T) {
+	kill := []string{"troll@example.com", "Spammer", "mario"}
+	if !isKilledAuthor("Bad Guy <TROLL@example.com>", kill) {
+		t.Fatal("expected exact email match in killfile")
+	}
+	if isKilledAuthor("Other <not-troll@example.com>", kill) {
+		t.Fatal("expected substring inside email NOT to match")
+	}
+	if !isKilledAuthor("Super Spammer <spam@example.org>", kill) {
+		t.Fatal("expected display name substring match in killfile")
+	}
+	if isKilledAuthor("Utente Normale <mario@example.com>", kill) {
+		t.Fatal("expected name-only entry NOT to match inside email address")
+	}
+	if isKilledAuthor("Utente Normale <ok@example.com>", kill) {
+		t.Fatal("expected normal user not to be killed")
+	}
+}
+
+func TestParseKillfileText(t *testing.T) {
+	raw := "troll@example.com\n\n  TROLL@example.com \nNome Utente\n"
+	got := parseKillfileText(raw)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 deduplicated entries, got %d: %v", len(got), got)
+	}
+	if got[0] != "troll@example.com" || got[1] != "Nome Utente" {
+		t.Fatalf("unexpected entries: %v", got)
+	}
+}
+
+
+func TestSaveConfigAtomicAndKillfilePersistence(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	cfgMu.RLock()
+	origCfg := cfg
+	cfgMu.RUnlock()
+	defer func() {
+		setConfig(origCfg)
+	}()
+	setConfig(Config{
+		NNTPServer:      "news.example.org:119",
+		DefaultFrom:     "Me <me@example.com>",
+		DBPath:          filepath.Join(tmpDir, "nurigeul.db"),
+		ListenAddr:      "127.0.0.1:8080",
+		SyncIntervalSec: 60,
+		MaxArticles:     50,
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/kill", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		group := strings.TrimSpace(r.FormValue("group"))
+		author := strings.TrimSpace(r.FormValue("author"))
+		entry := extractEmailAddr(author)
+		if entry == "" {
+			entry = author
+		}
+		cfgWriteMu.Lock()
+		cfgMu.RLock()
+		updated := cfg
+		cfgMu.RUnlock()
+		exists := false
+		for _, k := range updated.Killfile {
+			if strings.EqualFold(strings.TrimSpace(k), entry) {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			updated.Killfile = append(append([]string(nil), updated.Killfile...), entry)
+			if err := saveConfig(cfgPath, updated); err != nil {
+				cfgWriteMu.Unlock()
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			setConfig(updated)
+		}
+		cfgWriteMu.Unlock()
+		_ = group
+		w.WriteHeader(http.StatusSeeOther)
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			form := "group=comp.test&author=" + "Troll+User+%3Ctroll%40example.com%3E"
+			req := httptest.NewRequest(http.MethodPost, "/kill", strings.NewReader(form))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusSeeOther {
+				t.Errorf("expected 303, got %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+
+	cfgMu.RLock()
+	kill := append([]string(nil), cfg.Killfile...)
+	cfgMu.RUnlock()
+	if len(kill) != 1 || kill[0] != "troll@example.com" {
+		t.Fatalf("expected deduplicated killfile [troll@example.com], got %v", kill)
+	}
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("expected persisted config.json: %v", err)
 	}
 }
