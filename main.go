@@ -42,7 +42,7 @@ import (
 
 const configPath = "config.json"
 
-var appVersion = "0.9.0-beta.1"
+var appVersion = "0.9.1"
 
 type Config struct {
 	NNTPServer      string `json:"nntp_server"`
@@ -56,7 +56,8 @@ type Config struct {
 	SyncIntervalSec int    `json:"sync_interval_sec"`
 	MaxArticles     int    `json:"max_articles"`
 	KeepArticles    int    `json:"keep_articles"`
-	OpenBrowser     bool   `json:"open_browser"`
+	OpenBrowser     bool     `json:"open_browser"`
+	Killfile        []string `json:"killfile,omitempty"`
 }
 
 type GroupInfo struct {
@@ -87,6 +88,8 @@ type PageData struct {
 	ComposeMode     bool
 	ConfigMode      bool
 	Config          Config
+	KillfileText    string
+	Version         string
 	ReplyTo         *Article
 	QuotedBody      string
 	LastSyncTime    string
@@ -248,6 +251,54 @@ func quoteText(text string) string {
 		lines[i] = "> " + line
 	}
 	return strings.Join(lines, "\n") + "\n\n"
+}
+
+
+func extractEmailAddr(s string) string {
+	if start := strings.IndexByte(s, '<'); start >= 0 {
+		if end := strings.IndexByte(s[start+1:], '>'); end >= 0 {
+			return strings.ToLower(strings.TrimSpace(s[start+1 : start+1+end]))
+		}
+	}
+	return ""
+}
+
+func isKilledAuthor(author string, killfile []string) bool {
+	if len(killfile) == 0 {
+		return false
+	}
+	a := strings.ToLower(strings.TrimSpace(author))
+	aEmail := extractEmailAddr(author)
+	for _, entry := range killfile {
+		e := strings.ToLower(strings.TrimSpace(entry))
+		if e == "" {
+			continue
+		}
+		if a == e || strings.Contains(a, e) {
+			return true
+		}
+		if aEmail != "" && aEmail == e {
+			return true
+		}
+	}
+	return false
+}
+
+func parseKillfileText(raw string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(raw, "\n") {
+		e := strings.TrimSpace(line)
+		if e == "" {
+			continue
+		}
+		key := strings.ToLower(e)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func initDB() {
@@ -962,7 +1013,7 @@ func postArticle(group, from, subject, references, body string) error {
 	fmt.Fprintf(dw, "Subject: %s\r\n", encodedSubject)
 	fmt.Fprintf(dw, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
 	fmt.Fprintf(dw, "Message-ID: %s\r\n", generateMessageID())
-	fmt.Fprintf(dw, "User-Agent: nurigeul 0.9.0-beta.1\r\n")
+	fmt.Fprintf(dw, "User-Agent: nurigeul 0.9.1\r\n")
 	fmt.Fprintf(dw, "MIME-Version: 1.0\r\n")
 	fmt.Fprintf(dw, "Content-Type: text/plain; charset=UTF-8\r\n")
 	fmt.Fprintf(dw, "Content-Transfer-Encoding: 8bit\r\n")
@@ -1058,6 +1109,12 @@ const htmlTemplate = `<!DOCTYPE html>
 		.item.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
 		.item.reply { background: var(--beos-surface); border-left: 3px solid var(--beos-border); }
 		.item.reply.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
+		.item.mine { background: #fff8e1; border-left: 4px solid #c98a00; }
+		.item.mine:hover { background: #ffefc2; }
+		.item.mine.active { background: #ffe49c; border-left: 4px solid #a16b00; }
+		.item.mine.read .subject { color: #5c4300; }
+		.mine-badge { display: inline-block; background: #c98a00; color: #ffffff; font-size: 0.72em; font-weight: 700; padding: 1px 5px; border-radius: 2px; margin-left: 6px; vertical-align: middle; text-transform: uppercase; letter-spacing: 0.03em; }
+		.msg-header.mine { background: #fff8e1; border-left: 4px solid #c98a00; padding: 12px 14px; border-bottom: 1px solid #e0c370; }
 		.tree-marker { color: var(--beos-muted); font-family: monospace; margin-right: 4px; }
 		.thread-row { display: flex; align-items: stretch; border-bottom: 1px solid #c6c6c6; }
 		.thread-row.collapsed-hidden { display: none; }
@@ -1073,6 +1130,8 @@ const htmlTemplate = `<!DOCTYPE html>
 		.msg-header { border-bottom: 1px solid var(--beos-border); padding-bottom: 14px; margin-bottom: 18px; display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
 		.actions-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; flex-shrink: 0; }
 		.actions-row .btn { padding: 4px 8px; font-size: 0.78em; white-space: nowrap; }
+		.btn-kill { background: #2c2c2c; color: #f5f5f5; border-color: #111111; font-size: 0.9em; line-height: 1; }
+		.btn-kill:hover { background: #8f1d1d; border-color: #5c1010; color: #ffffff; }
 		.msg-header h2 { margin: 0 0 8px 0; font-size: 1.22em; color: var(--beos-title-dark); }
 		pre { white-space: pre-wrap; word-wrap: break-word; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.91em; line-height: 1.55; color: var(--beos-ink); }
 		.alert { padding: 11px 14px; font-size: 0.9em; margin-bottom: 14px; border-radius: 2px; border: 1px solid var(--beos-border); }
@@ -1102,7 +1161,7 @@ const htmlTemplate = `<!DOCTYPE html>
 </head>
 <body class="view-{{.MobileView}}">
 	<div class="groups-pane">
-		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nurigeul <span>누리글</span></span><div style="display:flex;align-items:center;gap:10px;"><a href="https://github.com/nocromodro/nurigeul.git" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
+		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nurigeul <span>누리글</span> <span style="font-size:0.72em;opacity:0.85;font-weight:400;margin-left:4px;">v{{.Version}}</span></span><div style="display:flex;align-items:center;gap:10px;"><a href="https://github.com/nocromodro/nurigeul.git" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
 		<div class="group-list" id="group-list">
 			{{range .Groups}}
 			<a class="group-item {{if eq .Name $.CurrentGroup}}active{{end}}" href="/?group={{.Name}}" data-group="{{.Name}}">
@@ -1163,13 +1222,13 @@ const htmlTemplate = `<!DOCTYPE html>
 			{{else if $isRoot}}
 			<span class="thread-toggle placeholder" aria-hidden="true">•</span>
 			{{end}}
-			<a class="item {{if gt $art.Depth 0}}reply{{end}} {{if $art.Read}}read{{end}} {{if and $.SelectedArticle (eq $art.Number $.SelectedArticle.Number)}}active{{end}}"
+			<a class="item {{if gt $art.Depth 0}}reply{{end}} {{if isMine $art.Author $.DefaultFrom}}mine{{end}} {{if $art.Read}}read{{end}} {{if and $.SelectedArticle (eq $art.Number $.SelectedArticle.Number)}}active{{end}}"
 			   style="padding-left: {{indent $art.Depth}}px;"
 			   href="/?group={{$.CurrentGroup}}&msg={{$art.Number}}{{if $.SearchQuery}}&q={{$.SearchQuery}}{{end}}">
 				<div class="subject">
 					{{if gt $art.Depth 0}}<span class="tree-marker">↳</span>{{end}}{{$art.Subject}}
 				</div>
-				<div class="meta">{{$art.Author}} • {{$art.Date}}</div>
+				<div class="meta">{{$art.Author}}{{if isMine $art.Author $.DefaultFrom}}<span class="mine-badge">Tu</span>{{end}} • {{$art.Date}}</div>
 			</a>
 		</div>
 		{{end}}
@@ -1208,6 +1267,10 @@ const htmlTemplate = `<!DOCTYPE html>
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
 					Firma (supporta più righe)
 					<textarea name="signature" rows="3" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;font-family:monospace;">{{.Config.Signature}}</textarea>
+				</label>
+				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
+					Utenti nascosti / Killfile (uno per riga: nome o email)
+					<textarea name="killfile" rows="3" placeholder="troll@example.com&#10;Nome Utente" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;font-family:monospace;">{{.KillfileText}}</textarea>
 				</label>
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
 					Intervallo sync (secondi, min. 15)
@@ -1268,14 +1331,19 @@ const htmlTemplate = `<!DOCTYPE html>
 			</form>
 
 		{{else if .SelectedArticle}}
-			<div class="msg-header">
+			<div class="msg-header {{if isMine .SelectedArticle.Author .DefaultFrom}}mine{{end}}">
 				<div>
 					<h2>{{.SelectedArticle.Subject}}</h2>
-					<div class="meta">Da: <strong>{{.SelectedArticle.Author}}</strong> • Data: {{.SelectedArticle.Date}}</div>
+					<div class="meta">Da: <strong>{{.SelectedArticle.Author}}</strong>{{if isMine .SelectedArticle.Author .DefaultFrom}}<span class="mine-badge">Tu</span>{{end}} • Data: {{.SelectedArticle.Date}}</div>
 				</div>
 				<div class="actions-row">
 					<a class="btn mobile-back" style="background:#6b7280;" href="/?group={{.CurrentGroup}}">← Discussioni</a>
 					<button type="button" class="btn" id="toggle-headers-btn" onclick="toggleMessageHeaders()">Mostra header</button>
+					<form method="POST" action="/kill" style="display:inline;margin:0;" onsubmit="return confirm('Nascondere tutti i messaggi di questo utente (killfile)?');">
+						<input type="hidden" name="group" value="{{.CurrentGroup}}">
+						<input type="hidden" name="author" value="{{.SelectedArticle.Author}}">
+						<button type="submit" class="btn btn-kill" title="Nascondi utente (killfile)">☠</button>
+					</form>
 					<a class="btn btn-primary" href="/?group={{.CurrentGroup}}&reply={{.SelectedArticle.Number}}">Rispondi</a>
 				</div>
 			</div>
@@ -1484,6 +1552,30 @@ func main() {
 		"indent": func(depth int) int {
 			return 15 + (depth * 18)
 		},
+		"isMine": func(author, defaultFrom string) bool {
+			a := strings.ToLower(strings.TrimSpace(author))
+			d := strings.ToLower(strings.TrimSpace(defaultFrom))
+			if a == "" || d == "" {
+				return false
+			}
+			if a == d {
+				return true
+			}
+			// Confronta anche l'indirizzo email dentro <...>
+			extractEmail := func(s string) string {
+				if start := strings.IndexByte(s, '<'); start >= 0 {
+					if end := strings.IndexByte(s[start+1:], '>'); end >= 0 {
+						return strings.TrimSpace(s[start+1 : start+1+end])
+					}
+				}
+				return ""
+			}
+			dEmail := extractEmail(d)
+			if dEmail != "" && strings.Contains(a, dEmail) {
+				return true
+			}
+			return false
+		},
 	}
 	tmpl := template.Must(template.New("index").Funcs(funcMap).Parse(htmlTemplate))
 
@@ -1590,6 +1682,44 @@ func main() {
 		http.Redirect(w, r, "/?group="+url.QueryEscape(group)+"&msg_ok="+url.QueryEscape("Messaggio pubblicato con successo!"), http.StatusSeeOther)
 	})
 
+	mux.HandleFunc("/kill", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		group := strings.TrimSpace(r.FormValue("group"))
+		author := strings.TrimSpace(r.FormValue("author"))
+		if author == "" {
+			http.Redirect(w, r, "/?group="+url.QueryEscape(group), http.StatusSeeOther)
+			return
+		}
+		entry := extractEmailAddr(author)
+		if entry == "" {
+			entry = author
+		}
+		cfgMu.RLock()
+		currentCfg := cfg
+		cfgMu.RUnlock()
+		updated := currentCfg
+		exists := false
+		for _, k := range updated.Killfile {
+			if strings.EqualFold(strings.TrimSpace(k), entry) {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			updated.Killfile = append(updated.Killfile, entry)
+			if err := saveConfig(configPath, updated); err != nil {
+				http.Redirect(w, r, "/?group="+url.QueryEscape(group)+"&err="+url.QueryEscape("Errore salvataggio killfile: "+err.Error()), http.StatusSeeOther)
+				return
+			}
+			setConfig(updated)
+		}
+		msgOk := fmt.Sprintf("Utente aggiunto al killfile: %s", entry)
+		http.Redirect(w, r, "/?group="+url.QueryEscape(group)+"&msg_ok="+url.QueryEscape(msgOk), http.StatusSeeOther)
+	})
+
 	mux.HandleFunc("/config", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Redirect(w, r, "/?config=1", http.StatusSeeOther)
@@ -1620,6 +1750,7 @@ func main() {
 			MaxArticles:     maxArticles,
 			KeepArticles:    keepArticles,
 			OpenBrowser:     r.FormValue("open_browser") == "1",
+			Killfile:        parseKillfileText(r.FormValue("killfile")),
 		}
 		if updated.NNTPServer == "" || updated.DefaultFrom == "" || updated.DBPath == "" || updated.ListenAddr == "" {
 			http.Redirect(w, r, "/?config=1&err="+url.QueryEscape("Server, Mittente, DB e Indirizzo ascolto sono obbligatori"), http.StatusSeeOther)
@@ -1671,6 +1802,8 @@ func main() {
 			DefaultFrom:  cfg.DefaultFrom,
 			ConfigMode:   configMode,
 			Config:       cfg,
+			KillfileText: strings.Join(cfg.Killfile, "\n"),
+			Version:      appVersion,
 			SearchQuery:  searchQuery,
 			LastSyncTime: tStr,
 			MobileView:   mobileView,
@@ -1746,6 +1879,9 @@ func main() {
 				for rows.Next() {
 					var a Article
 					if err := rows.Scan(&a.Number, &a.MessageID, &a.References, &a.Subject, &a.Author, &a.Date, &a.Read); err == nil {
+						if isKilledAuthor(a.Author, cfg.Killfile) {
+							continue
+						}
 						flat = append(flat, a)
 					}
 				}

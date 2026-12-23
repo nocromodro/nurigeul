@@ -1,5 +1,5 @@
 @echo off
-set VERSION=0.9.0-beta.1
+set VERSION=0.9.1
 
 if not exist go.sum (
     echo go.sum mancante, eseguo go mod tidy...

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-VERSION="${VERSION:-0.9.0-beta.1}"
+VERSION="${VERSION:-0.9.1}"
 
 if [ ! -f go.sum ]; then
   echo "go.sum mancante, eseguo go mod tidy..."
