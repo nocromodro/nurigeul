@@ -113,6 +113,7 @@ type PageData struct {
 
 var (
 	cfgMu        sync.RWMutex
+	cfgSaveMu    sync.Mutex
 	cfgWriteMu   sync.Mutex
 	cfg          Config
 	db           *sql.DB
@@ -868,9 +869,17 @@ func markRepliesToMine(articles []Article, defaultFrom string) []Article {
 		if len(refs) == 0 {
 			continue
 		}
-		parentID := normalizeMsgID(refs[len(refs)-1])
-		if parent, ok := byMsgID[parentID]; ok && isMineAuthor(parent.Author, defaultFrom) {
-			out[i].ReplyToMine = true
+		for j := len(refs) - 1; j >= 0; j-- {
+			refID := normalizeMsgID(refs[j])
+			if refID == "" {
+				continue
+			}
+			if parent, ok := byMsgID[refID]; ok {
+				if isMineAuthor(parent.Author, defaultFrom) {
+					out[i].ReplyToMine = true
+				}
+				break
+			}
 		}
 	}
 	return out
@@ -1999,10 +2008,19 @@ func main() {
 			if changed {
 				cfg.LastGroup = currentGroup
 			}
-			cfgSnap := cfg
 			cfgMu.Unlock()
 			if changed {
-				_ = saveConfig(configPath, cfgSnap)
+				go func(group string) {
+					cfgSaveMu.Lock()
+					defer cfgSaveMu.Unlock()
+					cfgMu.RLock()
+					snap := cfg
+					cfgMu.RUnlock()
+					snap.LastGroup = group
+					if err := saveConfig(configPath, snap); err != nil {
+						log.Printf("[CONFIG] op=last_group group=%s path=%s err=%v", group, configPath, err)
+					}
+				}(currentGroup)
 			}
 		}
 
