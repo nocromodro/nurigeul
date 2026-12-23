@@ -82,8 +82,9 @@ type Article struct {
 	Author     string
 	Date       string
 	Body       string
-	Read       bool
-	Depth      int
+	Read              bool
+	Depth             int
+	KilledPlaceholder bool
 }
 
 type PageData struct {
@@ -833,6 +834,50 @@ func buildThreadedList(flat []Article) []Article {
 	return result
 }
 
+func buildThreadedListWithKillfile(flat []Article, killfile []string) []Article {
+	threaded := buildThreadedList(flat)
+	if len(killfile) == 0 {
+		return threaded
+	}
+	killed := make([]bool, len(threaded))
+	for i, a := range threaded {
+		if isKilledAuthor(a.Author, killfile) {
+			killed[i] = true
+		}
+	}
+	// Un articolo killato diventa segnaposto collassato solo se ha almeno un discendente visibile
+	keepAsPlaceholder := make([]bool, len(threaded))
+	for i, a := range threaded {
+		if !killed[i] {
+			continue
+		}
+		for j := i + 1; j < len(threaded); j++ {
+			if threaded[j].Depth <= a.Depth {
+				break
+			}
+			if !killed[j] {
+				keepAsPlaceholder[i] = true
+				break
+			}
+		}
+	}
+	var out []Article
+	for i, a := range threaded {
+		if killed[i] {
+			if keepAsPlaceholder[i] {
+				a.KilledPlaceholder = true
+				a.Subject = "[messaggio nascosto]"
+				a.Author = ""
+				out = append(out, a)
+			}
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+
 func decodeBodyPart(r io.Reader, contentType, transferEncoding string) string {
 	switch strings.ToLower(strings.TrimSpace(transferEncoding)) {
 	case "quoted-printable":
@@ -1204,12 +1249,17 @@ const htmlTemplate = `<!DOCTYPE html>
 		.tree-marker { color: var(--beos-muted); font-family: monospace; margin-right: 4px; }
 		.thread-row { display: flex; align-items: stretch; border-bottom: 1px solid #c6c6c6; }
 		.thread-row.collapsed-hidden { display: none; }
-		.thread-row > a.item { flex: 1; border-bottom: none; min-width: 0; }
+		.thread-row > a.item, .thread-row > div.item { flex: 1; border-bottom: none; min-width: 0; }
+		.thread-row.reply-row > a.item, .thread-row.reply-row > div.item { padding-left: 24px; }
+		.thread-row[data-depth="2"] > a.item, .thread-row[data-depth="2"] > div.item { padding-left: 40px; }
+		.thread-row[data-depth="3"] > a.item, .thread-row[data-depth="3"] > div.item { padding-left: 56px; }
+		.thread-row[data-depth="4"] > a.item, .thread-row[data-depth="4"] > div.item { padding-left: 72px; }
 		.thread-toggle { width: 28px; flex-shrink: 0; border: none; background: var(--beos-bg); color: var(--beos-ink); cursor: pointer; font-size: 11px; display: flex; align-items: center; justify-content: center; padding: 0; border-right: 1px solid #c6c6c6; }
 		.thread-toggle:hover { background: var(--beos-accent); }
 		.thread-toggle.placeholder { cursor: default; pointer-events: none; color: transparent; background: var(--beos-panel); }
 		.subject { font-weight: 700; margin-bottom: 3px; color: var(--beos-ink); font-size: 0.93em; }
 		.item.read .subject { font-weight: 400; color: var(--beos-muted); }
+		.item.killed-placeholder { opacity: 0.6; font-style: italic; background: var(--beos-surface); color: var(--beos-muted); cursor: default; }
 		.meta { font-size: 0.79em; color: var(--beos-muted); }
 
 		.content-pane { flex: 1; padding: 22px; overflow-y: auto; background: var(--beos-surface); }
@@ -1309,14 +1359,17 @@ const htmlTemplate = `<!DOCTYPE html>
 			{{else if $isRoot}}
 			<span class="thread-toggle placeholder" aria-hidden="true">•</span>
 			{{end}}
-			<a class="item {{if gt $art.Depth 0}}reply{{end}} {{if isMine $art.Author $.DefaultFrom}}mine{{end}} {{if $art.Read}}read{{end}} {{if and $.SelectedArticle (eq $art.Number $.SelectedArticle.Number)}}active{{end}}"
-			   style="padding-left: {{indent $art.Depth}}px;"
-			   href="/?group={{$.CurrentGroup}}&msg={{$art.Number}}{{if $.SearchQuery}}&q={{$.SearchQuery}}{{end}}">
-				<div class="subject">
-					{{if gt $art.Depth 0}}<span class="tree-marker">↳</span>{{end}}{{$art.Subject}}
-				</div>
+			{{if $art.KilledPlaceholder}}
+			<div class="item {{if gt $art.Depth 0}}reply{{end}} killed-placeholder" title="Messaggio nascosto dal killfile">
+				<div class="subj">{{if gt $art.Depth 0}}↳ {{end}}[messaggio nascosto]</div>
+				<div class="meta">killfile • {{$art.Date}}</div>
+			</div>
+			{{else}}
+			<a class="item {{if gt $art.Depth 0}}reply{{end}} {{if isMine $art.Author $.DefaultFrom}}mine{{end}} {{if $art.Read}}read{{end}} {{if and $.SelectedArticle (eq $art.Number $.SelectedArticle.Number)}}active{{end}}" href="/?group={{urlquery $.CurrentGroup}}&msg={{$art.Number}}">
+				<div class="subj">{{if gt $art.Depth 0}}↳ {{end}}{{$art.Subject}}</div>
 				<div class="meta">{{$art.Author}}{{if isMine $art.Author $.DefaultFrom}}<span class="mine-badge">Tu</span>{{end}} • {{$art.Date}}</div>
 			</a>
+			{{end}}
 		</div>
 		{{end}}
 	</div>
@@ -1966,9 +2019,6 @@ func main() {
 				for rows.Next() {
 					var a Article
 					if err := rows.Scan(&a.Number, &a.MessageID, &a.References, &a.Subject, &a.Author, &a.Date, &a.Read); err == nil {
-						if isKilledAuthor(a.Author, killfile) {
-							continue
-						}
 						flat = append(flat, a)
 					}
 				}
@@ -1976,7 +2026,7 @@ func main() {
 					log.Printf("[DB] Errore iterazione articoli %s: %v", currentGroup, err)
 				}
 				rows.Close()
-				data.Articles = buildThreadedList(flat)
+				data.Articles = buildThreadedListWithKillfile(flat, killfile)
 			}
 		}
 

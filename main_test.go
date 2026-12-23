@@ -222,3 +222,21 @@ func TestSaveConfigAtomicAndKillfilePersistence(t *testing.T) {
 		t.Fatalf("expected persisted config.json: %v", err)
 	}
 }
+
+func TestBuildThreadedListWithKillfilePlaceholder(t *testing.T) {
+	flat := []Article{
+		{Number: 1, MessageID: "<1@test>", Subject: "Root killato", Author: "Troll <troll@example.com>"},
+		{Number: 2, MessageID: "<2@test>", References: "<1@test>", Subject: "Re: Root killato", Author: "Utente <ok@example.com>"},
+		{Number: 3, MessageID: "<3@test>", Subject: "Solo killato", Author: "Troll <troll@example.com>"},
+	}
+	res := buildThreadedListWithKillfile(flat, []string{"troll@example.com"})
+	if len(res) != 2 {
+		t.Fatalf("expected 2 items (1 placeholder + 1 reply), got %d: %+v", len(res), res)
+	}
+	if !res[0].KilledPlaceholder || res[0].Depth != 0 {
+		t.Fatalf("expected first item to be depth-0 placeholder, got %+v", res[0])
+	}
+	if res[1].Number != 2 || res[1].Depth != 1 {
+		t.Fatalf("expected reply to keep depth 1 under placeholder, got %+v", res[1])
+	}
+}
