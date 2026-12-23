@@ -240,3 +240,21 @@ func TestBuildThreadedListWithKillfilePlaceholder(t *testing.T) {
 		t.Fatalf("expected reply to keep depth 1 under placeholder, got %+v", res[1])
 	}
 }
+
+func TestMarkRepliesToMine(t *testing.T) {
+	articles := []Article{
+		{Number: 1, MessageID: "<me@test>", Author: "Me <me@example.com>", Subject: "Mio post"},
+		{Number: 2, MessageID: "<r1@test>", References: "<me@test>", Author: "Altri <a@example.com>", Subject: "Re: Mio post", Depth: 1},
+		{Number: 3, MessageID: "<r2@test>", References: "<me@test> <r1@test>", Author: "Terzi <b@example.com>", Subject: "Re: Re: Mio post", Depth: 2},
+	}
+	res := markRepliesToMine(articles, "me@example.com")
+	if res[0].ReplyToMine {
+		t.Fatalf("own post should not be marked as ReplyToMine")
+	}
+	if !res[1].ReplyToMine {
+		t.Fatalf("direct reply to own post should be marked as ReplyToMine")
+	}
+	if res[2].ReplyToMine {
+		t.Fatalf("indirect reply should not be marked as direct ReplyToMine")
+	}
+}

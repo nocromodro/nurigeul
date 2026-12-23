@@ -66,6 +66,7 @@ type Config struct {
 	KeepArticles    int    `json:"keep_articles"`
 	OpenBrowser     bool     `json:"open_browser"`
 	Killfile        []string `json:"killfile,omitempty"`
+	LastGroup       string   `json:"last_group,omitempty"`
 }
 
 type GroupInfo struct {
@@ -85,6 +86,7 @@ type Article struct {
 	Read              bool
 	Depth             int
 	KilledPlaceholder bool
+	ReplyToMine       bool
 }
 
 type PageData struct {
@@ -320,6 +322,10 @@ func extractEmailAddr(s string) string {
 		if end := strings.IndexByte(s[start+1:], '>'); end >= 0 {
 			return strings.ToLower(strings.TrimSpace(s[start+1 : start+1+end]))
 		}
+	}
+	s = strings.ToLower(strings.TrimSpace(s))
+	if strings.Contains(s, "@") && !strings.ContainsAny(s, " 	") {
+		return s
 	}
 	return ""
 }
@@ -834,6 +840,42 @@ func buildThreadedList(flat []Article) []Article {
 	return result
 }
 
+
+
+func normalizeMsgID(id string) string {
+	id = strings.TrimSpace(id)
+	id = strings.Trim(id, "<>")
+	return strings.ToLower(id)
+}
+
+func markRepliesToMine(articles []Article, defaultFrom string) []Article {
+	if strings.TrimSpace(defaultFrom) == "" || len(articles) == 0 {
+		return articles
+	}
+	byMsgID := make(map[string]Article, len(articles))
+	for _, a := range articles {
+		if key := normalizeMsgID(a.MessageID); key != "" {
+			byMsgID[key] = a
+		}
+	}
+	out := make([]Article, len(articles))
+	copy(out, articles)
+	for i := range out {
+		if out[i].KilledPlaceholder || isMineAuthor(out[i].Author, defaultFrom) {
+			continue
+		}
+		refs := strings.Fields(out[i].References)
+		if len(refs) == 0 {
+			continue
+		}
+		parentID := normalizeMsgID(refs[len(refs)-1])
+		if parent, ok := byMsgID[parentID]; ok && isMineAuthor(parent.Author, defaultFrom) {
+			out[i].ReplyToMine = true
+		}
+	}
+	return out
+}
+
 func buildThreadedListWithKillfile(flat []Article, killfile []string) []Article {
 	threaded := buildThreadedList(flat)
 	if len(killfile) == 0 {
@@ -1237,14 +1279,16 @@ const htmlTemplate = `<!DOCTYPE html>
 
 		.item { display: block; padding: 11px 14px; border-bottom: 1px solid #c6c6c6; text-decoration: none; color: #000000; min-height: 46px; background: #ffffff; }
 		.item:hover { background: #f2f2f2; }
-		.item.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
+		.item.active { background: var(--beos-select); border-left: none; }
 		.item.reply { background: #ffffff; border-left: 3px solid var(--beos-border); color: #000000; }
-		.item.reply.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
-		.item.mine { background: #fff8e1; border-left: 4px solid #c98a00; }
-		.item.mine:hover { background: #ffefc2; }
-		.item.mine.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
-		.item.mine.read .subject { color: #5c4300; }
-		.mine-badge { display: inline-block; background: #c98a00; color: #ffffff; font-size: 0.72em; font-weight: 700; padding: 1px 5px; border-radius: 2px; margin-left: 6px; vertical-align: middle; text-transform: uppercase; letter-spacing: 0.03em; }
+		.item.reply.active { background: var(--beos-select); border-left: none; }
+		.item.mine { background: #fffdf5; border-left: 4px solid #eab308; }
+		.item.mine:hover { background: #fef9e3; }
+		.item.mine.active { background: var(--beos-select); border-left: none; }
+		.item.mine.read .subject { color: #7a6210; }
+		.mine-badge { display: inline-block; background: #eab308; color: #1f1600; font-size: 0.72em; font-weight: 700; padding: 1px 5px; border-radius: 2px; margin-left: 6px; vertical-align: middle; text-transform: uppercase; letter-spacing: 0.03em; }
+		.item.reply-to-mine { border-left: 4px solid #15803d; }
+		.reply-mine-badge { display: inline-block; background: #15803d; color: #ffffff; font-size: 0.70em; font-weight: 700; padding: 1px 5px; border-radius: 2px; margin-left: 6px; vertical-align: middle; letter-spacing: 0.02em; }
 		.msg-header.mine { background: #fff8e1; border-left: 4px solid #c98a00; padding: 12px 14px; border-bottom: 1px solid #e0c370; }
 		.tree-marker { color: var(--beos-muted); font-family: monospace; margin-right: 4px; }
 		.thread-row { display: flex; align-items: stretch; border-bottom: 1px solid #c6c6c6; }
@@ -1263,13 +1307,14 @@ const htmlTemplate = `<!DOCTYPE html>
 		.item.read { background: #ffffff; color: #777777; opacity: 1; }
 		.item.read .subj { font-weight: 400; color: #777777; }
 		.item.read .meta { color: #888888; }
-		.item.mine.read .subj { color: #5c4300; }
+		.item.mine.read .subj { color: #7a6210; }
 		.thread-row > a.item.active,
 		.thread-row[data-depth="0"] > a.item.active,
 		.item.active,
 		.item.read.active,
 		.item.reply.read.active,
-		.item.mine.read.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
+		.item.mine.read.active,
+		.item.reply-to-mine.active { background: var(--beos-select); border-left: none; }
 		.item.killed-placeholder { opacity: 0.6; font-style: italic; background: var(--beos-surface); color: var(--beos-muted); cursor: default; }
 		.meta { font-size: 0.79em; color: var(--beos-muted); }
 
@@ -1376,9 +1421,9 @@ const htmlTemplate = `<!DOCTYPE html>
 				<div class="meta">killfile • {{$art.Date}}</div>
 			</div>
 			{{else}}
-			<a class="item {{if gt $art.Depth 0}}reply{{end}} {{if isMine $art.Author $.DefaultFrom}}mine{{end}} {{if $art.Read}}read{{end}} {{if and $.SelectedArticle (eq $art.Number $.SelectedArticle.Number)}}active{{end}}" href="/?group={{urlquery $.CurrentGroup}}&msg={{$art.Number}}">
+			<a class="item {{if gt $art.Depth 0}}reply{{end}} {{if isMine $art.Author $.DefaultFrom}}mine{{end}} {{if $art.ReplyToMine}}reply-to-mine{{end}} {{if $art.Read}}read{{end}} {{if and $.SelectedArticle (eq $art.Number $.SelectedArticle.Number)}}active{{end}}" href="/?group={{urlquery $.CurrentGroup}}&msg={{$art.Number}}">
 				<div class="subj">{{if gt $art.Depth 0}}↳ {{end}}{{$art.Subject}}</div>
-				<div class="meta">{{$art.Author}}{{if isMine $art.Author $.DefaultFrom}}<span class="mine-badge">Tu</span>{{end}} • {{$art.Date}}</div>
+				<div class="meta">{{$art.Author}}{{if isMine $art.Author $.DefaultFrom}}<span class="mine-badge">Tu</span>{{end}}{{if $art.ReplyToMine}}<span class="reply-mine-badge">↻ A te</span>{{end}} • {{$art.Date}}</div>
 			</a>
 			{{end}}
 		</div>
@@ -1932,8 +1977,33 @@ func main() {
 		searchQuery := strings.TrimSpace(r.URL.Query().Get("q"))
 		currentGroup := groupParam
 
+		if currentGroup == "" {
+			cfgMu.Lock()
+			lastGroup := strings.TrimSpace(cfg.LastGroup)
+			cfgMu.Unlock()
+			if lastGroup != "" {
+				for _, g := range groups {
+					if g.Name == lastGroup {
+						currentGroup = g.Name
+						break
+					}
+				}
+			}
+		}
 		if currentGroup == "" && len(groups) > 0 {
 			currentGroup = groups[0].Name
+		}
+		if currentGroup != "" {
+			cfgMu.Lock()
+			changed := cfg.LastGroup != currentGroup
+			if changed {
+				cfg.LastGroup = currentGroup
+			}
+			cfgSnap := cfg
+			cfgMu.Unlock()
+			if changed {
+				_ = saveConfig(configPath, cfgSnap)
+			}
 		}
 
 		syncStateMu.RLock()
@@ -2051,7 +2121,7 @@ func main() {
 					log.Printf("[DB] Errore iterazione articoli %s: %v", currentGroup, err)
 				}
 				rows.Close()
-				data.Articles = buildThreadedListWithKillfile(flat, killfile)
+				data.Articles = markRepliesToMine(buildThreadedListWithKillfile(flat, killfile), cfg.DefaultFrom)
 			}
 		}
 
