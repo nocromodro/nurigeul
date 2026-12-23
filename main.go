@@ -44,7 +44,7 @@ import (
 const configPath = "config.json"
 
 var (
-	appVersion = "0.9.2"
+	appVersion = "0.9.3"
 	appRepoURL = "https://github.com/nocromodro/nurigeul.git"
 )
 
@@ -1235,14 +1235,14 @@ const htmlTemplate = `<!DOCTYPE html>
 		.search-bar button { background: var(--beos-accent); border-color: #7a6200; }
 		.search-bar a:hover { background: var(--beos-light); }
 
-		.item { display: block; padding: 11px 14px; border-bottom: 1px solid #c6c6c6; text-decoration: none; color: inherit; min-height: 46px; background: var(--beos-panel); }
-		.item:hover { background: var(--beos-light); }
+		.item { display: block; padding: 11px 14px; border-bottom: 1px solid #c6c6c6; text-decoration: none; color: #000000; min-height: 46px; background: #ffffff; }
+		.item:hover { background: #f2f2f2; }
 		.item.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
-		.item.reply { background: var(--beos-surface); border-left: 3px solid var(--beos-border); }
+		.item.reply { background: #ffffff; border-left: 3px solid var(--beos-border); color: #000000; }
 		.item.reply.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
 		.item.mine { background: #fff8e1; border-left: 4px solid #c98a00; }
 		.item.mine:hover { background: #ffefc2; }
-		.item.mine.active { background: #ffe49c; border-left: 4px solid #a16b00; }
+		.item.mine.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
 		.item.mine.read .subject { color: #5c4300; }
 		.mine-badge { display: inline-block; background: #c98a00; color: #ffffff; font-size: 0.72em; font-weight: 700; padding: 1px 5px; border-radius: 2px; margin-left: 6px; vertical-align: middle; text-transform: uppercase; letter-spacing: 0.03em; }
 		.msg-header.mine { background: #fff8e1; border-left: 4px solid #c98a00; padding: 12px 14px; border-bottom: 1px solid #e0c370; }
@@ -1257,8 +1257,19 @@ const htmlTemplate = `<!DOCTYPE html>
 		.thread-toggle { width: 28px; flex-shrink: 0; border: none; background: var(--beos-bg); color: var(--beos-ink); cursor: pointer; font-size: 11px; display: flex; align-items: center; justify-content: center; padding: 0; border-right: 1px solid #c6c6c6; }
 		.thread-toggle:hover { background: var(--beos-accent); }
 		.thread-toggle.placeholder { cursor: default; pointer-events: none; color: transparent; background: var(--beos-panel); }
-		.subject { font-weight: 700; margin-bottom: 3px; color: var(--beos-ink); font-size: 0.93em; }
-		.item.read .subject { font-weight: 400; color: var(--beos-muted); }
+		.subject, .subj { font-weight: 700; margin-bottom: 3px; color: #000000; font-size: 0.93em; }
+		.item:not(.read) .subj { color: #000000; font-weight: 700; }
+		.item:not(.read) .meta { color: #000000; }
+		.item.read { background: #ffffff; color: #777777; opacity: 1; }
+		.item.read .subj { font-weight: 400; color: #777777; }
+		.item.read .meta { color: #888888; }
+		.item.mine.read .subj { color: #5c4300; }
+		.thread-row > a.item.active,
+		.thread-row[data-depth="0"] > a.item.active,
+		.item.active,
+		.item.read.active,
+		.item.reply.read.active,
+		.item.mine.read.active { background: var(--beos-select); border-left: 4px solid var(--beos-title); }
 		.item.killed-placeholder { opacity: 0.6; font-style: italic; background: var(--beos-surface); color: var(--beos-muted); cursor: default; }
 		.meta { font-size: 0.79em; color: var(--beos-muted); }
 
@@ -1721,12 +1732,19 @@ func main() {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		group := r.FormValue("group")
-		if group != "" {
-			if _, err := db.Exec("UPDATE articles SET read = 1 WHERE group_name = ?", group); err != nil {
-				log.Printf("[DB] Errore mark-read %s: %v", group, err)
-			}
+		group := strings.TrimSpace(r.FormValue("group"))
+		if group == "" {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
 		}
+		res, err := db.Exec("UPDATE articles SET read = 1 WHERE group_name = ?", group)
+		if err != nil {
+			log.Printf("[DB] Errore mark-read %s: %v", group, err)
+			http.Redirect(w, r, "/?group="+url.QueryEscape(group)+"&err="+url.QueryEscape("Errore salvataggio stato letti"), http.StatusSeeOther)
+			return
+		}
+		affected, _ := res.RowsAffected()
+		log.Printf("[DB] mark-read group=%s rows=%d", group, affected)
 		http.Redirect(w, r, "/?group="+url.QueryEscape(group), http.StatusSeeOther)
 	})
 
@@ -1735,12 +1753,19 @@ func main() {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		group := r.FormValue("group")
-		if group != "" {
-			if _, err := db.Exec("UPDATE articles SET read = 0 WHERE group_name = ?", group); err != nil {
-				log.Printf("[DB] Errore mark-unread %s: %v", group, err)
-			}
+		group := strings.TrimSpace(r.FormValue("group"))
+		if group == "" {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
 		}
+		res, err := db.Exec("UPDATE articles SET read = 0 WHERE group_name = ?", group)
+		if err != nil {
+			log.Printf("[DB] Errore mark-unread %s: %v", group, err)
+			http.Redirect(w, r, "/?group="+url.QueryEscape(group)+"&err="+url.QueryEscape("Errore salvataggio stato non letti"), http.StatusSeeOther)
+			return
+		}
+		affected, _ := res.RowsAffected()
+		log.Printf("[DB] mark-unread group=%s rows=%d", group, affected)
 		http.Redirect(w, r, "/?group="+url.QueryEscape(group), http.StatusSeeOther)
 	})
 

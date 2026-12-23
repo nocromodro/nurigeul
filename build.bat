@@ -1,5 +1,5 @@
 @echo off
-if exist VERSION (set /p VERSION=<VERSION) else (set VERSION=0.9.2)
+if exist VERSION (set /p VERSION=<VERSION) else (set VERSION=0.9.3)
 
 if not exist go.sum (
     echo go.sum mancante, eseguo go mod tidy...
