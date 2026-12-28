@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-VERSION="${VERSION:-$(cat VERSION 2>/dev/null || echo 0.9.9)}"
+VERSION="${VERSION:-$(cat VERSION 2>/dev/null || echo 0.9.9.1)}"
 
 if [ ! -f go.sum ]; then
   echo "go.sum mancante, eseguo go mod tidy..."
@@ -24,6 +24,9 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -mod=readonly -ldflag
 
 echo "Compilazione per macOS (Apple Silicon arm64)..."
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-darwin-arm64 .
+
+echo "Compilazione per macOS (Intel amd64)..."
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-darwin-amd64 .
 
 cp config.example.json dist/
 echo "Fatto! Eseguibili nurigeul v${VERSION} pronti nella cartella dist/"

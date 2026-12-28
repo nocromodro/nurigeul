@@ -61,7 +61,7 @@ import (
 const configPath = "config.json"
 
 var (
-	appVersion = "0.9.9"
+	appVersion = "0.9.9.1"
 	appRepoURL = "https://github.com/nocromodro/nurigeul.git"
 )
 
@@ -72,6 +72,7 @@ func appUserAgent() string {
 type Config struct {
 	NNTPServer   string `json:"nntp_server"`
 	UseTLS       bool   `json:"use_tls"`
+	UseStartTLS  bool   `json:"use_starttls,omitempty"`
 	NNTPUser     string `json:"nntp_user"`
 	NNTPPass     string `json:"nntp_pass"`
 	DefaultName  string `json:"default_name,omitempty"`
@@ -150,6 +151,9 @@ var (
 		CharsetReader: charsetReader,
 	}
 	reHTMLTags = regexp.MustCompile(`<[^>]*>`)
+	// insecureSkipVerifyForTests is only enabled by tests with a
+	// self-signed fake server; it is never set in normal runs.
+	insecureSkipVerifyForTests bool
 )
 
 func fatalExit(format string, args ...any) {
@@ -318,6 +322,9 @@ func saveConfig(path string, c Config) error {
 	}
 	if c.KeepArticles < 0 {
 		c.KeepArticles = 0
+	}
+	if c.UseTLS {
+		c.UseStartTLS = false
 	}
 	c.NNTPServer = normalizeNNTPAddr(c.NNTPServer, c.UseTLS)
 	raw, err := json.MarshalIndent(c, "", "  ")
@@ -593,6 +600,7 @@ in cache della pagina.</p>
 <p>Se stavi scrivendo un messaggio, il pulsante <strong>Indietro</strong>
 del browser dovrebbe farti recuperare il testo.</p>
 <p><a href="%s" style="display:inline-block;background:#ffcc00;color:#1a1a1a;font-weight:700;text-decoration:none;padding:10px 18px;border:1px solid #7a6200;border-radius:2px;">Ricarica la pagina e riprova</a></p>
+
 </body></html>`, html.EscapeString(target))
 }
 
@@ -799,6 +807,7 @@ func initDB() {
 		fatalExit("Errore creazione schema SQLite: %v", err)
 	}
 	_, _ = db.Exec("ALTER TABLE articles ADD COLUMN user_agent TEXT DEFAULT ''")
+	initFTS()
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_articles_group_num ON articles(group_name, number DESC)")
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_articles_group_read ON articles(group_name, read)")
 
@@ -807,6 +816,58 @@ func initDB() {
 	if count == 0 {
 		db.Exec("INSERT INTO subscriptions (group_name) VALUES ('php.general'), ('php.internals')")
 	}
+}
+
+// initFTS creates the FTS5 full-text index over subject, author and
+// body, kept in sync by triggers. On an existing database the index is
+// built once from the articles already stored.
+func initFTS() {
+	var exists int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='articles_fts'`).Scan(&exists)
+	stmts := []string{
+		`CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
+			subject, author, body,
+			content='articles', content_rowid='rowid',
+			tokenize='unicode61 remove_diacritics 2')`,
+		`CREATE TRIGGER IF NOT EXISTS articles_fts_ai AFTER INSERT ON articles BEGIN
+			INSERT INTO articles_fts(rowid, subject, author, body)
+			VALUES (new.rowid, new.subject, new.author, COALESCE(new.body, ''));
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS articles_fts_ad AFTER DELETE ON articles BEGIN
+			INSERT INTO articles_fts(articles_fts, rowid, subject, author, body)
+			VALUES ('delete', old.rowid, old.subject, old.author, COALESCE(old.body, ''));
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS articles_fts_au AFTER UPDATE ON articles BEGIN
+			INSERT INTO articles_fts(articles_fts, rowid, subject, author, body)
+			VALUES ('delete', old.rowid, old.subject, old.author, COALESCE(old.body, ''));
+			INSERT INTO articles_fts(rowid, subject, author, body)
+			VALUES (new.rowid, new.subject, new.author, COALESCE(new.body, ''));
+		END`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			log.Printf("[DB] Indice full-text non disponibile (%v), la ricerca userà LIKE", err)
+			return
+		}
+	}
+	if exists == 0 {
+		if _, err := db.Exec(`INSERT INTO articles_fts(articles_fts) VALUES('rebuild')`); err != nil {
+			log.Printf("[DB] Costruzione indice full-text fallita: %v", err)
+		}
+	}
+}
+
+// ftsMatchQuery turns free text into a safe FTS5 MATCH expression: every
+// word becomes a quoted prefix term, all words must match.
+func ftsMatchQuery(q string) string {
+	var terms []string
+	for _, w := range strings.Fields(q) {
+		w = strings.ReplaceAll(w, `"`, "")
+		if w != "" {
+			terms = append(terms, `"`+w+`"*`)
+		}
+	}
+	return strings.Join(terms, " ")
 }
 
 func normalizeNNTPAddr(addr string, useTLS bool) string {
@@ -854,12 +915,12 @@ func dialNNTP() (*textproto.Conn, net.Conn, error) {
 	var err error
 
 	addr := normalizeNNTPAddr(snap.NNTPServer, snap.UseTLS)
+	host, _, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		host = addr
+	}
 	if snap.UseTLS {
-		host, _, splitErr := net.SplitHostPort(addr)
-		if splitErr != nil {
-			host = addr
-		}
-		rawConn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		rawConn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: insecureSkipVerifyForTests}) // #nosec G402 -- only set by tests
 	} else {
 		rawConn, err = dialer.Dial("tcp", addr)
 	}
@@ -880,6 +941,20 @@ func dialNNTP() (*textproto.Conn, net.Conn, error) {
 		return nil, nil, fmt.Errorf("connessione rifiutata dal server [%d]: %s", code, msg)
 	}
 
+	caps := readCapabilities(conn, rawConn)
+	if snap.UseStartTLS && !snap.UseTLS {
+		if len(caps) > 0 && !caps["STARTTLS"] {
+			conn.Close()
+			return nil, nil, fmt.Errorf("il server non annuncia STARTTLS nelle CAPABILITIES")
+		}
+		conn, rawConn, err = upgradeStartTLS(conn, rawConn, host)
+		if err != nil {
+			return nil, nil, err
+		}
+		// RFC 4642: capabilities must be re-read after the upgrade.
+		_ = readCapabilities(conn, rawConn)
+	}
+
 	if snap.NNTPUser != "" {
 		if err := authenticateNNTP(conn, snap.NNTPUser, snap.NNTPPass); err != nil {
 			conn.Close()
@@ -888,6 +963,60 @@ func dialNNTP() (*textproto.Conn, net.Conn, error) {
 	}
 
 	return conn, rawConn, nil
+}
+
+// readCapabilities asks the server for its CAPABILITIES list and returns
+// the announced capability names. Servers that do not know the command
+// simply yield an empty set; that is not an error.
+func readCapabilities(conn *textproto.Conn, rawConn net.Conn) map[string]bool {
+	caps := make(map[string]bool)
+	bumpNNTPDeadline(rawConn)
+	id, err := conn.Cmd("CAPABILITIES")
+	if err != nil {
+		return caps
+	}
+	conn.StartResponse(id)
+	code, _, err := conn.ReadCodeLine(-1)
+	if err != nil || code != 101 {
+		conn.EndResponse(id)
+		return caps
+	}
+	lines, err := readDotLinesLimited(conn, 64*1024)
+	conn.EndResponse(id)
+	if err != nil {
+		return caps
+	}
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) > 0 {
+			caps[strings.ToUpper(fields[0])] = true
+		}
+	}
+	return caps
+}
+
+// upgradeStartTLS issues STARTTLS and wraps the plain connection in TLS.
+func upgradeStartTLS(conn *textproto.Conn, rawConn net.Conn, host string) (*textproto.Conn, net.Conn, error) {
+	bumpNNTPDeadline(rawConn)
+	id, err := conn.Cmd("STARTTLS")
+	if err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	conn.StartResponse(id)
+	code, msg, err := conn.ReadCodeLine(-1)
+	conn.EndResponse(id)
+	if err != nil || code != 382 {
+		conn.Close()
+		return nil, nil, fmt.Errorf("STARTTLS rifiutato dal server [%d]: %s", code, msg)
+	}
+	tlsConn := tls.Client(rawConn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: insecureSkipVerifyForTests}) // #nosec G402 -- only set by tests
+	bumpNNTPDeadline(rawConn)
+	if err := tlsConn.Handshake(); err != nil {
+		_ = rawConn.Close()
+		return nil, nil, fmt.Errorf("handshake TLS dopo STARTTLS fallito: %v", err)
+	}
+	return textproto.NewConn(tlsConn), tlsConn, nil
 }
 
 // authenticateNNTP performs AUTHINFO USER/PASS. Some servers accept the
@@ -1246,6 +1375,21 @@ func loadArticlePage(group, searchQuery string, limit int) ([]Article, bool) {
 	var rows *sql.Rows
 	var err error
 	if searchQuery != "" {
+		if match := ftsMatchQuery(searchQuery); match != "" {
+			rows, err = db.Query(`
+				SELECT a.number, COALESCE(a.message_id,''), COALESCE(a.references_hdr,''), a.subject, a.author, a.date, a.read
+				FROM articles_fts
+				JOIN articles a ON a.rowid = articles_fts.rowid
+				WHERE a.group_name = ? AND articles_fts MATCH ?
+				ORDER BY a.number DESC LIMIT ?`,
+				group, match, limit+1)
+			if err != nil {
+				log.Printf("[DB] Ricerca full-text fallita (%v), ripiego su LIKE", err)
+				rows = nil
+			}
+		}
+	}
+	if rows == nil && searchQuery != "" {
 		like := "%" + escapeLike(searchQuery) + "%"
 		if len([]rune(searchQuery)) >= 3 {
 			rows, err = db.Query(`
@@ -1262,7 +1406,7 @@ func loadArticlePage(group, searchQuery string, limit int) ([]Article, bool) {
 				ORDER BY number DESC LIMIT ?`,
 				group, like, like, limit+1)
 		}
-	} else {
+	} else if rows == nil {
 		rows, err = db.Query(`
 			SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
 			FROM articles WHERE group_name = ?
@@ -2069,7 +2213,7 @@ const htmlTemplate = `<!DOCTYPE html>
 			</div>
 			<div class="actions">
 				<button type="button" id="groups-expand-btn" class="btn pane-expand" title="Mostra la lista dei gruppi">&raquo; Gruppi</button>
-				<a class="btn" href="/?group={{.CurrentGroup}}&compose=1">+ Nuovo</a>
+				<a class="btn" id="new-msg-btn" href="/?group={{.CurrentGroup}}&compose=1" title="Nuovo messaggio (n)">+ Nuovo</a>
 				<form method="POST" action="/mark-read" style="display:inline;margin:0;">
 				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 					<input type="hidden" name="group" value="{{.CurrentGroup}}">
@@ -2093,7 +2237,7 @@ const htmlTemplate = `<!DOCTYPE html>
 		{{if .CurrentGroup}}
 		<form class="search-bar" method="GET" action="/">
 			<input type="hidden" name="group" value="{{.CurrentGroup}}">
-			<input type="text" name="q" value="{{.SearchQuery}}" placeholder="Cerca oggetto, autore o testo...">
+			<input type="text" id="search-input" name="q" value="{{.SearchQuery}}" placeholder="Cerca oggetto, autore o testo... ( / )">
 			<button type="submit">Cerca</button>
 			{{if .SearchQuery}}<a href="/?group={{.CurrentGroup}}">✕</a>{{end}}
 		</form>
@@ -2148,6 +2292,10 @@ const htmlTemplate = `<!DOCTYPE html>
 				<label style="display:flex;align-items:center;gap:8px;font-weight:600;">
 					<input type="checkbox" id="use-tls-checkbox" name="use_tls" value="1" {{if .Config.UseTLS}}checked{{end}}>
 					Usa TLS
+				</label>
+				<label style="display:flex;align-items:center;gap:8px;font-weight:600;">
+					<input type="checkbox" id="use-starttls-checkbox" name="use_starttls" value="1" {{if .Config.UseStartTLS}}checked{{end}}>
+					Usa STARTTLS (TLS sulla porta 119, alternativo a TLS)
 				</label>
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
 					Utente NNTP (opzionale)
@@ -2211,7 +2359,7 @@ const htmlTemplate = `<!DOCTYPE html>
 				<a class="btn mobile-back" style="background:#6b7280;" href="/?group={{.CurrentGroup}}">← Indietro</a>
 			</div>
 			<h2>{{if .ReplyTo}}Rispondi a: {{.ReplyTo.Subject}}{{else}}Nuovo messaggio in {{.CurrentGroup}}{{end}}</h2>
-			<form method="POST" action="/post">
+			<form method="POST" action="/post" id="compose-form" data-draft-key="{{.CurrentGroup}}|{{if .ReplyTo}}reply-{{.ReplyTo.Number}}{{else}}new{{end}}">
 				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 				<input type="hidden" name="group" value="{{.CurrentGroup}}">
 				{{if .ReplyTo}}
@@ -2232,6 +2380,8 @@ const htmlTemplate = `<!DOCTYPE html>
 				</div>
 				<div class="actions">
 					<button type="submit" class="btn btn-primary">Pubblica su Usenet</button>
+					<button type="button" class="btn" id="discard-draft-btn" style="background:#6b7280;">Scarta bozza</button>
+					<span id="draft-status" style="align-self:center;color:#6b7280;font-size:0.9em;"></span>
 					<a href="/?group={{.CurrentGroup}}" class="btn" style="background:#6b7280; padding:8px 14px;">Annulla</a>
 				</div>
 			</form>
@@ -2255,7 +2405,7 @@ const htmlTemplate = `<!DOCTYPE html>
 						<button type="submit" class="btn btn-kill" title="Nascondi utente (killfile)">☠</button>
 						{{end}}
 					</form>
-					<a class="btn btn-primary" href="/?group={{.CurrentGroup}}&reply={{.SelectedArticle.Number}}">Rispondi</a>
+					<a class="btn btn-primary" id="reply-btn" href="/?group={{.CurrentGroup}}&reply={{.SelectedArticle.Number}}" title="Rispondi (r)">Rispondi</a>
 				</div>
 			</div>
 			<div id="msg-headers-box" style="display:none;background:var(--beos-panel);border:1px solid var(--beos-border);border-radius:2px;padding:12px 14px;margin-bottom:16px;font-family:ui-monospace,SFMono-Regular,monospace;font-size:0.84em;line-height:1.5;">
@@ -2486,6 +2636,82 @@ const htmlTemplate = `<!DOCTYPE html>
   if (expandBtn) expandBtn.addEventListener('click', function() { setCollapsed(false); });
 })();
 </script>
+<script>
+(function() {
+  // Draft autosave: subject and body of the compose form are kept in
+  // localStorage per group/reply, so a reload or a crash does not lose
+  // a long message. The draft is cleared on publish or on demand.
+  var form = document.getElementById('compose-form');
+  if (form) {
+    var key = 'nurigeul_draft_' + (form.dataset.draftKey || 'new');
+    var subject = form.querySelector('input[name="subject"]');
+    var body = form.querySelector('textarea[name="body"]');
+    var status = document.getElementById('draft-status');
+    try {
+      var saved = JSON.parse(localStorage.getItem(key) || 'null');
+      if (saved && (saved.subject || saved.body)) {
+        if (subject && saved.subject) subject.value = saved.subject;
+        if (body && saved.body) body.value = saved.body;
+        if (status) status.textContent = 'Bozza ripristinata';
+      }
+    } catch (e) {}
+    var timer = null;
+    function saveDraft() {
+      try {
+        localStorage.setItem(key, JSON.stringify({
+          subject: subject ? subject.value : '',
+          body: body ? body.value : ''
+        }));
+        if (status) status.textContent = 'Bozza salvata';
+      } catch (e) {}
+    }
+    [subject, body].forEach(function(el) {
+      if (!el) return;
+      el.addEventListener('input', function() {
+        clearTimeout(timer);
+        timer = setTimeout(saveDraft, 400);
+      });
+    });
+    form.addEventListener('submit', function() {
+      try { localStorage.removeItem(key); } catch (e) {}
+    });
+    var discard = document.getElementById('discard-draft-btn');
+    if (discard) discard.addEventListener('click', function() {
+      try { localStorage.removeItem(key); } catch (e) {}
+      if (subject) subject.value = '';
+      if (body) body.value = '';
+      if (status) status.textContent = 'Bozza scartata';
+    });
+  }
+
+  // Keyboard shortcuts: j/k move in the thread list, Enter opens,
+  // n new message, r reply, / search. Ignored while typing.
+  var rows = Array.prototype.slice.call(document.querySelectorAll('.thread-row a.item'));
+  var current = -1;
+  rows.forEach(function(a, i) { if (a.classList.contains('active')) current = i; });
+  function focusRow(i) {
+    if (i < 0 || i >= rows.length) return;
+    current = i;
+    rows.forEach(function(a) { a.style.outline = ''; });
+    rows[i].style.outline = '2px solid var(--beos-accent)';
+    rows[i].scrollIntoView({ block: 'nearest' });
+  }
+  document.addEventListener('keydown', function(e) {
+    var tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'j') { focusRow(Math.min(current + 1, rows.length - 1)); }
+    else if (e.key === 'k') { focusRow(Math.max(current - 1, 0)); }
+    else if (e.key === 'Enter' && current >= 0 && rows[current]) { window.location = rows[current].href; }
+    else if (e.key === 'n') { var b = document.getElementById('new-msg-btn'); if (b) window.location = b.href; }
+    else if (e.key === 'r') { var r = document.getElementById('reply-btn'); if (r) window.location = r.href; }
+    else if (e.key === '/') {
+      var q = document.getElementById('search-input');
+      if (q) { e.preventDefault(); q.focus(); }
+    }
+  });
+})();
+</script>
+
 </body>
 </html>`
 
@@ -2718,6 +2944,7 @@ func main() {
 		updated := Config{
 			NNTPServer:      strings.TrimSpace(r.FormValue("nntp_server")),
 			UseTLS:          r.FormValue("use_tls") == "1",
+			UseStartTLS:     r.FormValue("use_starttls") == "1",
 			NNTPUser:        strings.TrimSpace(r.FormValue("nntp_user")),
 			NNTPPass:        r.FormValue("nntp_pass"),
 			DefaultName:     strings.TrimSpace(r.FormValue("default_name")),

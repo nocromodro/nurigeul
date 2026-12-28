@@ -9,12 +9,13 @@ installazione: lo avvii e si apre nel browser su `http://127.0.0.1:8080`.
 
 ## Funzioni
 
-- Lettura e invio su server NNTP, con TLS (porta 563) o in chiaro (119),
+- Lettura e invio su server NNTP, con TLS (porta 563), STARTTLS sulla 119 o in chiaro,
   autenticazione `AUTHINFO` opzionale
 - Threading con collasso/espansione, evidenziazione dei propri messaggi
   (`TU`) e delle risposte ai propri messaggi
 - Killfile per nascondere gli autori indesiderati
-- Ricerca locale su oggetto, autore e corpo dei messaggi scaricati
+- Ricerca full-text locale (FTS5) su oggetto, autore e corpo dei
+  messaggi scaricati, con prefissi e senza distinzione di accenti
 - Sincronizzazione automatica in background con una sola connessione
   NNTP per tutti i gruppi, conteggio dei non letti e lista thread
   caricata a pagine con pulsante per i messaggi più vecchi
@@ -23,6 +24,9 @@ installazione: lo avvii e si apre nel browser su `http://127.0.0.1:8080`.
   lista gruppi collassabile
 - URL cliccabili nel corpo dei messaggi, firma tagliata automaticamente
   quando rispondi, nome utente ed email configurabili separatamente
+- Bozze salvate automaticamente nel browser e scorciatoie da
+  tastiera (j/k per scorrere, Invio per aprire, n nuovo, r rispondi,
+  / cerca)
 - Protezione CSRF sui moduli web e avviso se l'interfaccia viene esposta
   oltre la rete locale
 
@@ -52,6 +56,7 @@ creata/aggiornata dalla pagina ⚙. I campi principali:
 | --- | --- |
 | `nntp_server` | Server NNTP, es. `news.example.org:563` |
 | `use_tls` | Connessione TLS (di solito con la porta 563) |
+| `use_starttls` | STARTTLS sulla porta 119 (alternativo a `use_tls`) |
 | `nntp_user` / `nntp_pass` | Credenziali, se il server le richiede |
 | `default_name` | Nome utente del mittente, es. `Mario Rossi` |
 | `default_email` | Email del mittente, es. `mario@example.com` |
@@ -72,7 +77,7 @@ personali: non condividerli e non committarli (sono già in `.gitignore`).
 ## Compilazione
 
 - **Linux / macOS / Raspberry Pi:** `./build.sh` genera in `dist/` gli
-  eseguibili per Linux amd64/arm64, Windows amd64 e macOS arm64
+  eseguibili per Linux amd64/arm64, Windows amd64 e macOS arm64/amd64
 - **Windows:** doppio clic su `build.bat`
 
 ## Sviluppo
@@ -84,7 +89,7 @@ go test ./...
 
 Il codice è in un unico `main.go` (interfaccia web incorporata nel
 binario), con i test in `main_test.go`, `fixes_test.go`,
-`responsive_test.go`, `csrf_test.go`, `features_test.go` e `optimizations_test.go`.
+`responsive_test.go`, `csrf_test.go`, `features_test.go` e `optimizations_test.go` e `features2_test.go`.
 
 ## Licenza
 

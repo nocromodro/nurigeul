@@ -1,6 +1,7 @@
 {
   "nntp_server": "news.nurigeul.invalid:119",
   "use_tls": false,
+  "use_starttls": false,
   "nntp_user": "",
   "nntp_pass": "",
   "default_name": "Utente nurigeul",
