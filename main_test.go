@@ -6,8 +6,8 @@ import (
 	"net/mail"
 	"os"
 	"path/filepath"
-	"sync"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -138,7 +138,6 @@ func TestParseKillfileText(t *testing.T) {
 		t.Fatalf("unexpected entries: %v", got)
 	}
 }
-
 
 func TestSaveConfigAtomicAndKillfilePersistence(t *testing.T) {
 	tmpDir := t.TempDir()

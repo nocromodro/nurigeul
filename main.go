@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
@@ -44,7 +45,7 @@ import (
 const configPath = "config.json"
 
 var (
-	appVersion = "0.9.3"
+	appVersion = "0.9.7"
 	appRepoURL = "https://github.com/nocromodro/nurigeul.git"
 )
 
@@ -53,17 +54,17 @@ func appUserAgent() string {
 }
 
 type Config struct {
-	NNTPServer      string `json:"nntp_server"`
-	UseTLS          bool   `json:"use_tls"`
-	NNTPUser        string `json:"nntp_user"`
-	NNTPPass        string `json:"nntp_pass"`
-	DefaultFrom     string `json:"default_from"`
-	Signature       string `json:"signature"`
-	DBPath          string `json:"db_path"`
-	ListenAddr      string `json:"listen_addr"`
-	SyncIntervalSec int    `json:"sync_interval_sec"`
-	MaxArticles     int    `json:"max_articles"`
-	KeepArticles    int    `json:"keep_articles"`
+	NNTPServer      string   `json:"nntp_server"`
+	UseTLS          bool     `json:"use_tls"`
+	NNTPUser        string   `json:"nntp_user"`
+	NNTPPass        string   `json:"nntp_pass"`
+	DefaultFrom     string   `json:"default_from"`
+	Signature       string   `json:"signature"`
+	DBPath          string   `json:"db_path"`
+	ListenAddr      string   `json:"listen_addr"`
+	SyncIntervalSec int      `json:"sync_interval_sec"`
+	MaxArticles     int      `json:"max_articles"`
+	KeepArticles    int      `json:"keep_articles"`
 	OpenBrowser     bool     `json:"open_browser"`
 	Killfile        []string `json:"killfile,omitempty"`
 	LastGroup       string   `json:"last_group,omitempty"`
@@ -75,14 +76,14 @@ type GroupInfo struct {
 }
 
 type Article struct {
-	Number     int
-	MessageID  string
-	References string
-	UserAgent  string
-	Subject    string
-	Author     string
-	Date       string
-	Body       string
+	Number            int
+	MessageID         string
+	References        string
+	UserAgent         string
+	Subject           string
+	Author            string
+	Date              string
+	Body              string
 	Read              bool
 	Depth             int
 	KilledPlaceholder bool
@@ -102,6 +103,7 @@ type PageData struct {
 	Config          Config
 	KillfileText    string
 	Version         string
+	CSRFToken       string
 	RepoURL         string
 	ReplyTo         *Article
 	QuotedBody      string
@@ -113,8 +115,9 @@ type PageData struct {
 
 var (
 	cfgMu        sync.RWMutex
-	cfgSaveMu    sync.Mutex
-	cfgWriteMu   sync.Mutex
+	cfgWriteMu   sync.Mutex // serialises every config.json write
+	csrfOnce     sync.Once
+	csrfToken    string
 	cfg          Config
 	db           *sql.DB
 	nntpMu       sync.Mutex
@@ -175,6 +178,15 @@ func loadConfig(path string) Config {
 	}
 	if defaultCfg.KeepArticles < 0 {
 		defaultCfg.KeepArticles = 0
+	}
+	if strings.TrimSpace(defaultCfg.NNTPServer) == "" {
+		defaultCfg.NNTPServer = "news.nurigeul.invalid:119"
+	}
+	if strings.TrimSpace(defaultCfg.DBPath) == "" {
+		defaultCfg.DBPath = "nurigeul.db"
+	}
+	if strings.TrimSpace(defaultCfg.ListenAddr) == "" {
+		defaultCfg.ListenAddr = "127.0.0.1:8080"
 	}
 	return defaultCfg
 }
@@ -240,6 +252,254 @@ func saveConfig(path string, c Config) error {
 		return err
 	}
 	return nil
+}
+
+const (
+	maxOverviewBytes = 16 << 20 // cap for OVER/XOVER responses
+	maxArticleBytes  = 8 << 20  // cap for ARTICLE responses
+	maxPostBodyBytes = 1 << 20  // cap for an outgoing article body
+)
+
+// validateGroupName rejects anything that could break out of an NNTP
+// command line (spaces, CR/LF, control characters) or that is not a
+// plausible newsgroup name.
+func validateGroupName(group string) error {
+	if group == "" || len(group) > 255 {
+		return fmt.Errorf("nome del gruppo non valido")
+	}
+	if strings.HasPrefix(group, ".") || strings.HasSuffix(group, ".") || strings.Contains(group, "..") {
+		return fmt.Errorf("nome del gruppo non valido: %q", group)
+	}
+	for _, r := range group {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '-' || r == '_' || r == '+'
+		if !ok {
+			return fmt.Errorf("nome del gruppo non valido: %q", group)
+		}
+	}
+	return nil
+}
+
+func validateNNTPUsername(user string) error {
+	if user == "" {
+		return nil
+	}
+	for _, r := range user {
+		if r <= ' ' || r == 0x7f {
+			return fmt.Errorf("utente NNTP non valido: niente spazi o caratteri di controllo")
+		}
+	}
+	return nil
+}
+
+func validateNNTPPassword(pass string) error {
+	for _, r := range pass {
+		if r == '\r' || r == '\n' || (r < ' ' && r != '\t') || r == 0x7f {
+			return fmt.Errorf("password NNTP non valida: niente CR/LF o caratteri di controllo")
+		}
+	}
+	return nil
+}
+
+func validateNoCRLF(what, value string) error {
+	if strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("%s non valido: niente CR/LF", what)
+	}
+	return nil
+}
+
+func validateListenAddr(addr string) error {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("indirizzo di ascolto non valido %q: %v", addr, err)
+	}
+	_ = host
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("porta di ascolto non valida in %q", addr)
+	}
+	return nil
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// escapeLike escapes a user search string for use inside a LIKE pattern
+// with ESCAPE '\', so % and _ are matched literally.
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+// sqliteDSN builds the SQLite DSN. Paths containing '?' or '#' go through
+// a file: URI so they cannot inject extra DSN parameters.
+func sqliteDSN(path string) string {
+	pragmas := "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)&_pragma=busy_timeout(5000)"
+	if strings.ContainsAny(path, "?#") {
+		u := url.URL{Scheme: "file", Path: path, RawQuery: pragmas}
+		return u.String()
+	}
+	return path + "?" + pragmas
+}
+
+// readDotLinesLimited reads a dot-terminated multiline NNTP response,
+// refusing anything larger than maxBytes so a hostile or broken server
+// cannot exhaust memory. Dot-stuffing is removed by DotReader.
+func readDotLinesLimited(conn *textproto.Conn, maxBytes int64) ([]string, error) {
+	data, err := io.ReadAll(io.LimitReader(conn.DotReader(), maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("risposta NNTP troppo grande (oltre %d byte)", maxBytes)
+	}
+	text := strings.TrimSuffix(string(data), "\n")
+	if text == "" {
+		return nil, nil
+	}
+	lines := strings.Split(text, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
+	}
+	return lines, nil
+}
+
+// csrfTokenPath stores the CSRF token next to config.json so that open
+// tabs keep working across restarts and upgrades: with a per-process
+// token, every restart invalidated the forms in already-open pages.
+const csrfTokenPath = ".nurigeul-csrf-token"
+
+// loadOrCreateCSRFToken reads the token from path, generating and saving
+// a new one (0600) when the file is missing or invalid. If the file
+// cannot be written, an ephemeral token is returned so the UI still
+// works for this run.
+func loadOrCreateCSRFToken(path string) string {
+	if data, err := os.ReadFile(path); err == nil {
+		token := strings.TrimSpace(string(data))
+		if raw, err := hex.DecodeString(token); err == nil && len(raw) == 32 {
+			return token
+		}
+	}
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand failure is effectively impossible; fall back to
+		// a time-based value rather than running without a token.
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	token := hex.EncodeToString(b)
+	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+		log.Printf("[CSRF] impossibile salvare il token in %s: %v (token valido solo per questa sessione)", path, err)
+	} else {
+		_ = os.Chmod(path, 0o600)
+	}
+	return token
+}
+
+// csrfTokenValue returns the CSRF token embedded in every form. It is
+// loaded (or created) once at first use and then kept in memory.
+func csrfTokenValue() string {
+	csrfOnce.Do(func() {
+		csrfToken = loadOrCreateCSRFToken(csrfTokenPath)
+	})
+	return csrfToken
+}
+
+// csrfRejectionReason returns "" when the request carries the valid
+// token, otherwise a short reason for the log. The token alone is the
+// proof that the form came from our own page: a foreign site cannot
+// read it, so Origin and Sec-Fetch-Site are not checked on top. They
+// caused false rejections when the page was opened in an embedded
+// browser or webview (Origin: null, Sec-Fetch-Site: cross-site) even
+// though the token was correct.
+func csrfRejectionReason(r *http.Request) string {
+	got := r.FormValue("csrf_token")
+	if got == "" {
+		return "token mancante"
+	}
+	want := csrfTokenValue()
+	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+		return "token non corrispondente"
+	}
+	return ""
+}
+
+func validCSRFRequest(r *http.Request) bool {
+	return csrfRejectionReason(r) == ""
+}
+
+// csrfProtect rejects state-changing POSTs that do not carry the token
+// from our own pages, so other websites cannot drive the local UI.
+func csrfProtect(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if reason := csrfRejectionReason(r); reason != "" {
+				log.Printf("[CSRF] POST %s rifiutato: %s (Origin=%q Sec-Fetch-Site=%q Host=%q)",
+					r.URL.Path, reason, r.Header.Get("Origin"), r.Header.Get("Sec-Fetch-Site"), r.Host)
+				writeCSRFError(w, r)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// writeCSRFError explains the rejection in plain words and offers a
+// one-click reload of the page the form came from. This happens when a
+// tab was opened before an upgrade or from a cached copy of the page.
+func writeCSRFError(w http.ResponseWriter, r *http.Request) {
+	target := "/"
+	if ref := r.Header.Get("Referer"); ref != "" {
+		if u, err := url.Parse(ref); err == nil && u.Host == r.Host && strings.HasPrefix(u.Path, "/") {
+			target = u.Path
+			if u.RawQuery != "" {
+				target += "?" + u.RawQuery
+			}
+		}
+	}
+	// Cache-busting parameter: the reload must not be served from the
+	// browser cache, or it would show the same stale form again.
+	sep := "?"
+	if strings.Contains(target, "?") {
+		sep = "&"
+	}
+	target += sep + "_r=" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	fmt.Fprintf(w, `<!DOCTYPE html>
+<html lang="it"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>nurigeul - richiesta rifiutata</title></head>
+<body style="font-family:system-ui,sans-serif;margin:40px auto;max-width:560px;padding:0 16px;color:#1a1a1a;">
+<h1 style="font-size:1.3em;">Richiesta rifiutata</h1>
+<p>Il modulo che hai inviato non conteneva un token di sicurezza valido.
+Succede di solito quando la scheda era aperta da prima di un aggiornamento
+o di un riavvio di nurigeul, oppure quando il browser ha usato una copia
+in cache della pagina.</p>
+<p>Se stavi scrivendo un messaggio, il pulsante <strong>Indietro</strong>
+del browser dovrebbe farti recuperare il testo.</p>
+<p><a href="%s" style="display:inline-block;background:#ffcc00;color:#1a1a1a;font-weight:700;text-decoration:none;padding:10px 18px;border:1px solid #7a6200;border-radius:2px;">Ricarica la pagina e riprova</a></p>
+</body></html>`, html.EscapeString(target))
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cache-Control", "no-store")
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func isMineAuthor(author, defaultFrom string) bool {
@@ -317,7 +577,6 @@ func quoteText(text string) string {
 	return strings.Join(lines, "\n") + "\n\n"
 }
 
-
 func extractEmailAddr(s string) string {
 	if start := strings.IndexByte(s, '<'); start >= 0 {
 		if end := strings.IndexByte(s[start+1:], '>'); end >= 0 {
@@ -382,7 +641,7 @@ func parseKillfileText(raw string) []string {
 
 func initDB() {
 	var err error
-	dsn := fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)&_pragma=busy_timeout(5000)", cfg.DBPath)
+	dsn := sqliteDSN(getConfig().DBPath)
 	db, err = sql.Open("sqlite", dsn)
 	if err != nil {
 		fatalExit("Errore apertura SQLite: %v", err)
@@ -451,17 +710,27 @@ func normalizeNNTPAddr(addr string, useTLS bool) string {
 }
 
 func dialNNTP() (*textproto.Conn, net.Conn, error) {
+	snap := getConfig()
+	if err := validateNNTPUsername(snap.NNTPUser); err != nil {
+		return nil, nil, err
+	}
+	if err := validateNNTPPassword(snap.NNTPPass); err != nil {
+		return nil, nil, err
+	}
+	if err := validateNoCRLF("server NNTP", snap.NNTPServer); err != nil {
+		return nil, nil, err
+	}
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
 	var rawConn net.Conn
 	var err error
 
-	addr := normalizeNNTPAddr(cfg.NNTPServer, cfg.UseTLS)
-	if cfg.UseTLS {
+	addr := normalizeNNTPAddr(snap.NNTPServer, snap.UseTLS)
+	if snap.UseTLS {
 		host, _, splitErr := net.SplitHostPort(addr)
 		if splitErr != nil {
 			host = addr
 		}
-		rawConn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: host})
+		rawConn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
 	} else {
 		rawConn, err = dialer.Dial("tcp", addr)
 	}
@@ -482,35 +751,86 @@ func dialNNTP() (*textproto.Conn, net.Conn, error) {
 		return nil, nil, fmt.Errorf("connessione rifiutata dal server [%d]: %s", code, msg)
 	}
 
-	if cfg.NNTPUser != "" {
-		id, err := conn.Cmd("AUTHINFO USER %s", cfg.NNTPUser)
-		if err != nil {
+	if snap.NNTPUser != "" {
+		if err := authenticateNNTP(conn, snap.NNTPUser, snap.NNTPPass); err != nil {
 			conn.Close()
 			return nil, nil, err
-		}
-		conn.StartResponse(id)
-		code, msg, err = conn.ReadResponse(381)
-		conn.EndResponse(id)
-		if err != nil {
-			conn.Close()
-			return nil, nil, fmt.Errorf("errore AUTHINFO USER [%d]: %s (%v)", code, msg, err)
-		}
-
-		id, err = conn.Cmd("AUTHINFO PASS %s", cfg.NNTPPass)
-		if err != nil {
-			conn.Close()
-			return nil, nil, err
-		}
-		conn.StartResponse(id)
-		code, msg, err = conn.ReadResponse(281)
-		conn.EndResponse(id)
-		if err != nil {
-			conn.Close()
-			return nil, nil, fmt.Errorf("errore AUTHINFO PASS [%d]: %s (%v)", code, msg, err)
 		}
 	}
 
 	return conn, rawConn, nil
+}
+
+// authenticateNNTP performs AUTHINFO USER/PASS. Some servers accept the
+// username alone and answer 281 straight away; others ask for the
+// password with 381.
+func authenticateNNTP(conn *textproto.Conn, user, pass string) error {
+	if err := validateNNTPUsername(user); err != nil {
+		return err
+	}
+	if err := validateNNTPPassword(pass); err != nil {
+		return err
+	}
+	id, err := conn.Cmd("AUTHINFO USER %s", user)
+	if err != nil {
+		return err
+	}
+	conn.StartResponse(id)
+	code, msg, err := conn.ReadCodeLine(-1)
+	conn.EndResponse(id)
+	if err != nil {
+		return fmt.Errorf("errore AUTHINFO USER [%d]: %s (%v)", code, msg, err)
+	}
+	if code == 281 {
+		return nil
+	}
+	if code != 381 {
+		return fmt.Errorf("errore AUTHINFO USER [%d]: %s", code, msg)
+	}
+
+	id, err = conn.Cmd("AUTHINFO PASS %s", pass)
+	if err != nil {
+		return err
+	}
+	conn.StartResponse(id)
+	code, msg, err = conn.ReadCodeLine(-1)
+	conn.EndResponse(id)
+	if err != nil {
+		return fmt.Errorf("errore AUTHINFO PASS [%d]: %s (%v)", code, msg, err)
+	}
+	if code != 281 {
+		return fmt.Errorf("errore AUTHINFO PASS [%d]: %s", code, msg)
+	}
+	return nil
+}
+
+// fetchOverview tries OVER first and falls back to the older XOVER on
+// servers that do not know OVER (500/501/502).
+func fetchOverview(conn *textproto.Conn, rawConn net.Conn, first, last int) ([]string, error) {
+	var lastErr error
+	for _, verb := range []string{"OVER", "XOVER"} {
+		id, err := conn.Cmd("%s %d-%d", verb, first, last)
+		if err != nil {
+			return nil, err
+		}
+		conn.StartResponse(id)
+		code, msg, err := conn.ReadCodeLine(-1)
+		if err == nil && code == 224 {
+			bumpNNTPDeadline(rawConn)
+			lines, readErr := readDotLinesLimited(conn, maxOverviewBytes)
+			conn.EndResponse(id)
+			return lines, readErr
+		}
+		conn.EndResponse(id)
+		if err != nil {
+			return nil, err
+		}
+		lastErr = fmt.Errorf("%s rifiutato dal server [%d]: %s", verb, code, msg)
+		if code != 500 && code != 501 && code != 502 {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
 }
 
 func bumpNNTPDeadline(rawConn net.Conn) {
@@ -521,8 +841,8 @@ func bumpNNTPDeadline(rawConn net.Conn) {
 
 func subscribeGroup(group string) error {
 	group = strings.TrimSpace(group)
-	if group == "" {
-		return fmt.Errorf("nome del gruppo non valido")
+	if err := validateGroupName(group); err != nil {
+		return err
 	}
 
 	nntpMu.Lock()
@@ -558,6 +878,9 @@ func subscribeGroup(group string) error {
 }
 
 func syncGroup(group string) error {
+	if err := validateGroupName(group); err != nil {
+		return err
+	}
 	nntpMu.Lock()
 	defer nntpMu.Unlock()
 
@@ -592,7 +915,7 @@ func syncGroup(group string) error {
 		return nil
 	}
 
-	maxArticles := cfg.MaxArticles
+	maxArticles := getConfig().MaxArticles
 	if maxArticles < 1 {
 		maxArticles = 60
 	}
@@ -604,18 +927,7 @@ func syncGroup(group string) error {
 		first = 1
 	}
 
-	id, err = conn.Cmd("XOVER %d-%d", first, serverLast)
-	if err != nil {
-		return err
-	}
-	conn.StartResponse(id)
-	if _, _, err := conn.ReadResponse(224); err != nil {
-		conn.EndResponse(id)
-		return err
-	}
-	bumpNNTPDeadline(rawConn)
-	lines, err := conn.ReadDotLines()
-	conn.EndResponse(id)
+	lines, err := fetchOverview(conn, rawConn, first, serverLast)
 	conn.Cmd("QUIT")
 	if err != nil {
 		return err
@@ -712,9 +1024,7 @@ func startBackgroundSync(ctx context.Context) {
 }
 
 func getSubscriptions() []GroupInfo {
-	cfgMu.RLock()
-	killfile := append([]string(nil), cfg.Killfile...)
-	cfgMu.RUnlock()
+	killfile := append([]string(nil), getConfig().Killfile...)
 
 	rows, err := db.Query(`
 		SELECT s.group_name, COALESCE(a.author, ''), a.read
@@ -841,8 +1151,6 @@ func buildThreadedList(flat []Article) []Article {
 	return result
 }
 
-
-
 func normalizeMsgID(id string) string {
 	id = strings.TrimSpace(id)
 	id = strings.Trim(id, "<>")
@@ -927,7 +1235,6 @@ func buildThreadedListWithKillfile(flat []Article, killfile []string) []Article 
 	}
 	return out
 }
-
 
 func decodeBodyPart(r io.Reader, contentType, transferEncoding string) string {
 	switch strings.ToLower(strings.TrimSpace(transferEncoding)) {
@@ -1049,6 +1356,9 @@ func extractReadableBody(msg *mail.Message) string {
 }
 
 func getArticle(group string, number int) (*Article, error) {
+	if err := validateGroupName(group); err != nil {
+		return nil, err
+	}
 	var art Article
 	var cachedBody sql.NullString
 	err := db.QueryRow(`
@@ -1059,7 +1369,7 @@ func getArticle(group string, number int) (*Article, error) {
 		return nil, err
 	}
 
-	if cachedBody.Valid && cachedBody.String != "" && art.UserAgent != "" {
+	if cachedBody.Valid && cachedBody.String != "" {
 		db.Exec("UPDATE articles SET read = 1 WHERE group_name = ? AND number = ?", group, number)
 		art.Body = cachedBody.String
 		art.Read = true
@@ -1097,7 +1407,7 @@ func getArticle(group string, number int) (*Article, error) {
 		return nil, err
 	}
 	bumpNNTPDeadline(rawConn)
-	lines, err := conn.ReadDotLines()
+	lines, err := readDotLinesLimited(conn, maxArticleBytes)
 	conn.EndResponse(id)
 	conn.Cmd("QUIT")
 	if err != nil {
@@ -1154,7 +1464,13 @@ func hasNonASCII(s string) bool {
 }
 
 func postArticle(group, from, subject, references, body string) error {
-	group = sanitizeHeaderValue(group)
+	group = strings.TrimSpace(group)
+	if err := validateGroupName(group); err != nil {
+		return err
+	}
+	if len(body) > maxPostBodyBytes {
+		return fmt.Errorf("messaggio troppo lungo (massimo %d byte)", maxPostBodyBytes)
+	}
 	from = sanitizeHeaderValue(from)
 	subject = sanitizeHeaderValue(subject)
 	references = sanitizeHeaderValue(references)
@@ -1208,7 +1524,7 @@ func postArticle(group, from, subject, references, body string) error {
 	normalizedBody = strings.ReplaceAll(normalizedBody, "\n", "\r\n")
 	fmt.Fprint(dw, normalizedBody)
 
-	if sig := strings.TrimSpace(cfg.Signature); sig != "" {
+	if sig := strings.TrimSpace(getConfig().Signature); sig != "" {
 		sig = strings.ReplaceAll(sig, "\r\n", "\n")
 		sig = strings.ReplaceAll(sig, "\n", "\r\n")
 		fmt.Fprintf(dw, "\r\n-- \r\n%s\r\n", sig)
@@ -1226,6 +1542,31 @@ func postArticle(group, from, subject, references, body string) error {
 	}
 
 	return nil
+}
+
+// shortGroupName abbreviates a newsgroup name for narrow screens by
+// reducing every component except the last to its first letter:
+// "comp.lang.go" -> "c.l.go", "it.discussioni.auto" -> "i.d.auto".
+// Names with at most two components are returned unchanged.
+func shortGroupName(name string) string {
+	parts := strings.Split(name, ".")
+	if len(parts) <= 2 {
+		return name
+	}
+	for i := 0; i < len(parts)-1; i++ {
+		if parts[i] != "" {
+			parts[i] = parts[i][:1]
+		}
+	}
+	return strings.Join(parts, ".")
+}
+
+var templateFuncs = template.FuncMap{
+	"add":        func(a, b int) int { return a + b },
+	"hasPrefix":  strings.HasPrefix,
+	"indent":     func(depth int) int { return 15 + (depth * 18) },
+	"isMine":     isMineAuthor,
+	"shortGroup": shortGroupName,
 }
 
 const htmlTemplate = `<!DOCTYPE html>
@@ -1252,24 +1593,26 @@ const htmlTemplate = `<!DOCTYPE html>
 		}
 		* { box-sizing: border-box; }
 		body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; display: flex; height: 100vh; color: var(--beos-ink); background: var(--beos-bg); overflow: hidden; }
-		.groups-pane { width: 310px; min-width: 240px; max-width: 460px; resize: horizontal; overflow: hidden; background: var(--beos-panel); color: var(--beos-ink); display: flex; flex-direction: column; flex-shrink: 0; border-right: 1px solid var(--beos-border); }
+		.groups-pane { width: clamp(200px, 18vw, 310px); min-width: 180px; max-width: 460px; resize: horizontal; overflow: hidden; background: var(--beos-panel); color: var(--beos-ink); display: flex; flex-direction: column; flex-shrink: 0; border-right: 1px solid var(--beos-border); }
 		.groups-header { padding: 11px 14px; font-weight: 700; background: var(--beos-title); color: #ffffff; font-size: 1.0em; letter-spacing: 0.3px; display: flex; align-items: baseline; gap: 6px; border-bottom: 1px solid var(--beos-title-dark); }
 		.groups-header span { font-size: 0.8em; font-weight: 500; color: var(--beos-accent); }
 		.sync-status { padding: 7px 14px; background: var(--beos-bg); color: var(--beos-muted); font-size: 0.75em; border-top: 1px solid var(--beos-border); }
 		.group-list { flex: 1; overflow-y: auto; background: var(--beos-panel); }
-		.group-item { display: flex; justify-content: space-between; align-items: center; padding: 11px 14px; color: var(--beos-ink); text-decoration: none; font-size: 0.9em; border-bottom: 1px solid #c6c6c6; min-height: 42px; }
+		.group-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 11px 14px; color: var(--beos-ink); text-decoration: none; font-size: 0.9em; border-bottom: 1px solid #c6c6c6; min-height: 42px; }
 		.group-item:hover { background: var(--beos-light); }
 		.group-item.active { background: var(--beos-title); color: #ffffff; font-weight: 600; }
-		.badge { background: var(--beos-bg); color: var(--beos-ink); border: 1px solid var(--beos-border); padding: 1px 7px; border-radius: 3px; font-size: 0.78em; }
+		.group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+		.group-name-short { display: none; }
+		.badge { flex-shrink: 0; background: var(--beos-bg); color: var(--beos-ink); border: 1px solid var(--beos-border); padding: 1px 7px; border-radius: 3px; font-size: 0.78em; }
 		.group-item.active .badge { background: var(--beos-accent); color: var(--beos-accent-ink); border-color: var(--beos-title-dark); font-weight: 700; }
 		.sub-form { padding: 11px; background: var(--beos-bg); border-top: 1px solid var(--beos-border); }
 		.sub-form input { width: 100%; padding: 8px 10px; border-radius: 2px; border: 1px solid var(--beos-border); background: var(--beos-surface); color: var(--beos-ink); font-size: 16px; margin-bottom: 8px; }
 		.sub-form button { width: 100%; padding: 8px; background: var(--beos-accent); color: var(--beos-accent-ink); border: 1px solid #7a6200; border-radius: 2px; cursor: pointer; font-size: 0.88em; font-weight: 700; min-height: 38px; }
 		.sub-form button:hover { background: #ffd633; }
 
-		.threads-pane { width: 35%; border-right: 1px solid var(--beos-border); overflow-y: auto; background: var(--beos-panel); flex-shrink: 0; }
+		.threads-pane { width: 35%; min-width: 0; border-right: 1px solid var(--beos-border); overflow-y: auto; background: var(--beos-panel); flex-shrink: 0; }
 		header { padding: 10px 14px; background: var(--beos-title); color: #ffffff; display: flex; justify-content: space-between; align-items: center; gap: 8px; position: sticky; top: 0; z-index: 10; min-height: 50px; border-bottom: 1px solid var(--beos-title-dark); }
-		.header-title { display: flex; align-items: center; gap: 8px; overflow: hidden; }
+		.header-title { display: flex; align-items: center; gap: 8px; overflow: hidden; min-width: 0; }
 		.header-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 		.actions { display: flex; gap: 6px; flex-shrink: 0; align-items: center; }
 		.btn { background: var(--beos-panel); color: var(--beos-ink); border: 1px solid #1b3652; padding: 5px 10px; border-radius: 2px; text-decoration: none; font-size: 0.82em; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; min-height: 30px; box-shadow: inset 1px 1px 0 var(--beos-light); }
@@ -1279,6 +1622,13 @@ const htmlTemplate = `<!DOCTYPE html>
 		.btn-primary { background: var(--beos-accent); color: var(--beos-accent-ink); border-color: #7a6200; font-weight: 700; padding: 8px 14px; }
 		.btn-primary:hover { background: #ffd633; }
 		.mobile-back { display: none; }
+		.pane-toggle { background: transparent; color: #ffffff; border: 1px solid rgba(255,255,255,0.55); border-radius: 2px; cursor: pointer; font-size: 13px; line-height: 1; padding: 3px 7px; }
+		.pane-toggle:hover { background: rgba(255,255,255,0.18); }
+		.pane-expand { display: none; }
+		@media (min-width: 769px) {
+			body.groups-collapsed .groups-pane { display: none; }
+			body.groups-collapsed .pane-expand { display: inline-flex; }
+		}
 
 		.search-bar { display: flex; gap: 6px; padding: 8px 12px; background: var(--beos-bg); border-bottom: 1px solid var(--beos-border); }
 		.search-bar input { flex: 1; padding: 6px 10px; border: 1px solid var(--beos-border); border-radius: 2px; font-size: 0.88em; background: var(--beos-surface); color: var(--beos-ink); }
@@ -1310,7 +1660,8 @@ const htmlTemplate = `<!DOCTYPE html>
 		.thread-toggle { width: 28px; flex-shrink: 0; border: none; background: var(--beos-bg); color: var(--beos-ink); cursor: pointer; font-size: 11px; display: flex; align-items: center; justify-content: center; padding: 0; border-right: 1px solid #c6c6c6; }
 		.thread-toggle:hover { background: var(--beos-accent); }
 		.thread-toggle.placeholder { cursor: default; pointer-events: none; color: transparent; background: var(--beos-panel); }
-		.subject, .subj { font-weight: 700; margin-bottom: 3px; color: #000000; font-size: 0.93em; }
+		.subject, .subj { font-weight: 700; margin-bottom: 3px; color: #000000; font-size: 0.93em; overflow-wrap: anywhere; }
+		.meta { overflow-wrap: anywhere; }
 		.item:not(.read) .subj { color: #000000; font-weight: 700; }
 		.item:not(.read) .meta { color: #000000; }
 		.item.read { background: #ffffff; color: #777777; opacity: 1; }
@@ -1327,7 +1678,7 @@ const htmlTemplate = `<!DOCTYPE html>
 		.item.killed-placeholder { opacity: 0.6; font-style: italic; background: var(--beos-surface); color: var(--beos-muted); cursor: default; }
 		.meta { font-size: 0.79em; color: var(--beos-muted); }
 
-		.content-pane { flex: 1; padding: 22px; overflow-y: auto; background: var(--beos-surface); }
+		.content-pane { flex: 1; min-width: 0; padding: 22px; overflow-y: auto; background: var(--beos-surface); }
 		.msg-header { border-bottom: 1px solid var(--beos-border); padding-bottom: 14px; margin-bottom: 18px; display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
 		.actions-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; flex-shrink: 0; }
 		.actions-row .btn { padding: 4px 8px; font-size: 0.78em; white-space: nowrap; }
@@ -1344,6 +1695,53 @@ const htmlTemplate = `<!DOCTYPE html>
 		input[type="text"], textarea { width: 100%; padding: 9px 11px; border: 1px solid var(--beos-border); border-radius: 2px; font-family: inherit; font-size: 16px; background: var(--beos-surface); color: var(--beos-ink); }
 		textarea { font-family: ui-monospace, monospace; height: 240px; resize: vertical; }
 
+
+		/* Schermi sotto il Full HD: colonne piu strette, nomi abbreviati. */
+		@media (max-width: 1599px) {
+			.groups-pane { width: 232px !important; min-width: 190px; }
+			.threads-pane { width: 31%; }
+			.content-pane { padding: 16px; }
+			.group-item { padding: 9px 11px; }
+			.item { padding: 9px 11px; }
+			.btn { padding: 5px 8px; }
+		}
+		@media (max-width: 1366px) {
+			.groups-pane { width: 202px !important; min-width: 168px; }
+			.threads-pane { width: 29%; }
+			.groups-header { padding: 9px 10px; font-size: 0.92em; }
+			.group-item { padding: 8px 10px; font-size: 0.85em; min-height: 36px; }
+			.sync-status { padding: 6px 10px; overflow-wrap: anywhere; }
+			.sub-form { padding: 8px; }
+			.item { padding: 8px 10px; min-height: 40px; }
+			.thread-row.reply-row > a.item, .thread-row.reply-row > div.item { padding-left: 18px; }
+			.thread-row[data-depth="2"] > a.item, .thread-row[data-depth="2"] > div.item { padding-left: 30px; }
+			.thread-row[data-depth="3"] > a.item, .thread-row[data-depth="3"] > div.item { padding-left: 42px; }
+			.thread-row[data-depth="4"] > a.item, .thread-row[data-depth="4"] > div.item { padding-left: 54px; }
+			header { padding: 8px 10px; flex-wrap: wrap; }
+			.actions { flex-wrap: wrap; justify-content: flex-end; }
+			.msg-header { flex-wrap: wrap; }
+			.actions-row { flex-wrap: wrap; }
+			.content-pane { padding: 14px; }
+			pre { font-size: 0.86em; }
+		}
+		@media (max-width: 1100px) {
+			.groups-pane { width: 170px !important; min-width: 148px; }
+			.threads-pane { width: 28%; }
+			.group-name-full { display: none; }
+			.group-name-short { display: inline; }
+			.group-item { font-size: 0.82em; }
+			.badge { padding: 0 5px; font-size: 0.72em; }
+			.groups-header .about-link { display: none; }
+			.subject, .subj { font-size: 0.88em; }
+			.meta { font-size: 0.74em; }
+		}
+		@media (max-width: 900px) {
+			.groups-pane { width: 150px !important; min-width: 132px; }
+			.threads-pane { width: 30%; }
+			.group-item { padding: 7px 8px; }
+			.sub-form input { font-size: 14px; padding: 7px 8px; }
+			.content-pane { padding: 12px; }
+		}
 		@media (max-width: 768px) {
 			.groups-pane, .threads-pane, .content-pane {
 				display: none;
@@ -1351,7 +1749,11 @@ const htmlTemplate = `<!DOCTYPE html>
 				height: 100vh;
 				border-right: none;
 			}
-			body.view-groups .groups-pane { display: flex; }
+			body.view-groups .groups-pane { display: flex; width: 100% !important; min-width: 0; }
+			.group-name-full { display: inline; }
+			.group-name-short { display: none; }
+			.pane-toggle, .pane-expand { display: none !important; }
+			.groups-header .about-link { display: inline; }
 			body.view-threads .threads-pane { display: block; }
 			body.view-content .content-pane { display: block; padding: 16px; }
 			.mobile-back { display: inline-flex; }
@@ -1363,17 +1765,18 @@ const htmlTemplate = `<!DOCTYPE html>
 </head>
 <body class="view-{{.MobileView}}">
 	<div class="groups-pane">
-		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nurigeul <span>누리글</span> <span style="font-size:0.72em;opacity:0.85;font-weight:400;margin-left:4px;">v{{.Version}}</span></span><div style="display:flex;align-items:center;gap:10px;"><a href="{{.RepoURL}}" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
+		<div class="groups-header" style="display:flex;justify-content:space-between;align-items:center;"><span>nurigeul <span>누리글</span> <span style="font-size:0.72em;opacity:0.85;font-weight:400;margin-left:4px;">v{{.Version}}</span></span><div style="display:flex;align-items:center;gap:10px;"><button type="button" id="groups-collapse-btn" class="pane-toggle" title="Nascondi la lista dei gruppi" aria-label="Nascondi la lista dei gruppi">&laquo;</button><a class="about-link" href="{{.RepoURL}}" target="_blank" rel="noopener noreferrer" title="About / GitHub" style="color:#ffffff;text-decoration:none;font-size:12px;font-weight:600;">About</a><a href="/?config=1" title="Configurazione" style="color:#ffcc00;text-decoration:none;font-size:16px;font-weight:700;">⚙</a></div></div>
 		<div class="group-list" id="group-list">
 			{{range .Groups}}
-			<a class="group-item {{if eq .Name $.CurrentGroup}}active{{end}}" href="/?group={{.Name}}" data-group="{{.Name}}">
-				<span>{{.Name}}</span>
+			<a class="group-item {{if eq .Name $.CurrentGroup}}active{{end}}" href="/?group={{.Name}}" data-group="{{.Name}}" title="{{.Name}}">
+				<span class="group-name"><span class="group-name-full">{{.Name}}</span><span class="group-name-short">{{shortGroup .Name}}</span></span>
 				<span class="badge" style="{{if eq .UnreadCount 0}}display:none;{{end}}">{{.UnreadCount}}</span>
 			</a>
 			{{end}}
 		</div>
 		<div class="sync-status" id="sync-status">Ultimo sync: {{.LastSyncTime}}</div>
 		<form class="sub-form" method="POST" action="/subscribe">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 			<input type="text" name="group" placeholder="es. php.announce" required>
 			<button type="submit">+ Iscriviti</button>
 		</form>
@@ -1386,19 +1789,23 @@ const htmlTemplate = `<!DOCTYPE html>
 				<strong>{{.CurrentGroup}}</strong>
 			</div>
 			<div class="actions">
+				<button type="button" id="groups-expand-btn" class="btn pane-expand" title="Mostra la lista dei gruppi">&raquo; Gruppi</button>
 				<a class="btn" href="/?group={{.CurrentGroup}}&compose=1">+ Nuovo</a>
 				<form method="POST" action="/mark-read" style="display:inline;margin:0;">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 					<input type="hidden" name="group" value="{{.CurrentGroup}}">
 					<button type="submit" class="btn" title="Segna tutti come letti">✓ Letti</button>
 				</form>
 				<form method="POST" action="/mark-unread" style="display:inline;margin:0;">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 					<input type="hidden" name="group" value="{{.CurrentGroup}}">
 					<button type="submit" class="btn" title="Segna tutti come non letti">↺ Non letti</button>
 				</form>
 				<button type="button" class="btn" id="collapse-all-threads" title="Collassa tutti i thread">▸ Tutti</button>
 				<button type="button" class="btn" id="expand-all-threads" title="Espandi tutti i thread">▾ Tutti</button>
-				<a class="btn" href="/?group={{.CurrentGroup}}&sync=1" title="Sincronizza ora">↻</a>
+				<form method="POST" action="/sync" style="display:inline;margin:0;"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="group" value="{{.CurrentGroup}}"><button type="submit" class="btn" title="Sincronizza ora">↻</button></form>
 				<form method="POST" action="/unsubscribe" style="display:inline;margin:0;" onsubmit="return confirm('Disiscriversi da {{.CurrentGroup}} ed eliminare i messaggi locali?');">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 					<input type="hidden" name="group" value="{{.CurrentGroup}}">
 					<button type="submit" class="btn btn-danger" title="Disiscriviti">✕</button>
 				</form>
@@ -1449,6 +1856,7 @@ const htmlTemplate = `<!DOCTYPE html>
 			</div>
 			<h2>Configurazione</h2>
 			<form method="POST" action="/config" style="display:flex;flex-direction:column;gap:12px;max-width:600px;">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
 					Server NNTP (host:porta)
 					<input type="text" id="nntp-server-input" name="nntp_server" value="{{.Config.NNTPServer}}" required style="padding:8px;border:1px solid #d1d5db;border-radius:6px;">
@@ -1462,8 +1870,12 @@ const htmlTemplate = `<!DOCTYPE html>
 					<input type="text" name="nntp_user" value="{{.Config.NNTPUser}}" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;">
 				</label>
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
-					Password NNTP (opzionale)
-					<input type="password" name="nntp_pass" value="{{.Config.NNTPPass}}" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;">
+					Password NNTP (opzionale, lascia vuoto per non cambiarla)
+					<input type="password" name="nntp_pass" value="" autocomplete="new-password" placeholder="••••••••" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;">
+				</label>
+				<label style="display:flex;align-items:center;gap:8px;font-weight:600;">
+					<input type="checkbox" name="clear_nntp_pass" value="1">
+					Rimuovi la password salvata
 				</label>
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
 					Mittente predefinito (From)
@@ -1512,6 +1924,7 @@ const htmlTemplate = `<!DOCTYPE html>
 			</div>
 			<h2>{{if .ReplyTo}}Rispondi a: {{.ReplyTo.Subject}}{{else}}Nuovo messaggio in {{.CurrentGroup}}{{end}}</h2>
 			<form method="POST" action="/post">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 				<input type="hidden" name="group" value="{{.CurrentGroup}}">
 				{{if .ReplyTo}}
 					<input type="hidden" name="references" value="{{if .ReplyTo.References}}{{.ReplyTo.References}} {{end}}{{.ReplyTo.MessageID}}">
@@ -1545,6 +1958,7 @@ const htmlTemplate = `<!DOCTYPE html>
 					<a class="btn mobile-back" style="background:#6b7280;" href="/?group={{.CurrentGroup}}">← Discussioni</a>
 					<button type="button" class="btn" id="toggle-headers-btn" onclick="toggleMessageHeaders()">Mostra header</button>
 					<form method="POST" action="/kill" style="display:inline;margin:0;" onsubmit="return confirm('Nascondere tutti i messaggi di questo utente (killfile)?');">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 						<input type="hidden" name="group" value="{{.CurrentGroup}}">
 						<input type="hidden" name="author" value="{{.SelectedArticle.Author}}">
 						{{if .SelectedKilled}}
@@ -1722,24 +2136,66 @@ const htmlTemplate = `<!DOCTYPE html>
 	</script>
 <script>
 (function() {
+  // Keep the token in every form fresh: if nurigeul was restarted with
+  // a different token while this tab stayed open, or the browser
+  // restored the page from its back/forward cache, the forms would
+  // otherwise submit a stale token and be rejected.
+  function refreshCSRFToken() {
+    fetch('/api/csrf-token').then(function(res) {
+      if (!res.ok) return null;
+      return res.json();
+    }).then(function(data) {
+      if (!data || !data.csrf_token) return;
+      document.querySelectorAll('input[name="csrf_token"]').forEach(function(input) {
+        input.value = data.csrf_token;
+      });
+    }).catch(function() {});
+  }
+  window.addEventListener('pageshow', function(event) {
+    if (event.persisted) refreshCSRFToken();
+  });
+  window.addEventListener('focus', refreshCSRFToken);
+  document.addEventListener('visibilitychange', function() {
+    if (!document.hidden) refreshCSRFToken();
+  });
+})();
+</script>
+<script>
+(function() {
   var pane = document.querySelector('.groups-pane');
   if (!pane) return;
   var key = 'nurigeul_groups_pane_w';
-  function isDesktop() { return window.matchMedia('(min-width: 901px)').matches; }
-  if (isDesktop()) {
+  var collapseKey = 'nurigeul_groups_collapsed';
+  // La larghezza salvata vale solo su schermi larghi: sotto i 1600px
+  // comandano le media query, cosi la preferenza non viene sovrascritta.
+  function isWide() { return window.matchMedia('(min-width: 1600px)').matches; }
+  if (isWide()) {
     var saved = parseInt(localStorage.getItem(key) || '', 10);
-    if (!isNaN(saved) && saved >= 240 && saved <= 460) {
+    if (!isNaN(saved) && saved >= 180 && saved <= 460) {
       pane.style.width = saved + 'px';
     }
   }
   if (typeof ResizeObserver !== 'undefined') {
     var ro = new ResizeObserver(function() {
-      if (!isDesktop()) { pane.style.width = ''; return; }
+      if (!isWide()) return;
       var w = Math.round(pane.getBoundingClientRect().width);
-      if (w >= 240 && w <= 460) localStorage.setItem(key, String(w));
+      if (w >= 180 && w <= 460) localStorage.setItem(key, String(w));
     });
     ro.observe(pane);
   }
+  function setCollapsed(collapsed) {
+    document.body.classList.toggle('groups-collapsed', collapsed);
+    try { localStorage.setItem(collapseKey, collapsed ? '1' : '0'); } catch (e) {}
+  }
+  try {
+    if (localStorage.getItem(collapseKey) === '1') {
+      document.body.classList.add('groups-collapsed');
+    }
+  } catch (e) {}
+  var collapseBtn = document.getElementById('groups-collapse-btn');
+  var expandBtn = document.getElementById('groups-expand-btn');
+  if (collapseBtn) collapseBtn.addEventListener('click', function() { setCollapsed(true); });
+  if (expandBtn) expandBtn.addEventListener('click', function() { setCollapsed(false); });
 })();
 </script>
 </body>
@@ -1755,18 +2211,27 @@ func main() {
 
 	go startBackgroundSync(ctx)
 
-	funcMap := template.FuncMap{
-		"add": func(a, b int) int { return a + b },
-		"hasPrefix": strings.HasPrefix,
-		"indent": func(depth int) int {
-			return 15 + (depth * 18)
-		},
-		"isMine": isMineAuthor,
-	}
-	tmpl := template.Must(template.New("index").Funcs(funcMap).Parse(htmlTemplate))
+	tmpl := template.Must(template.New("index").Funcs(templateFuncs).Parse(htmlTemplate))
 
 	mux := http.NewServeMux()
+	// Lets an already-open page refresh the token in its forms (for
+	// example after a restart with a different token, or a back/forward
+	// cache restore) without losing what the user typed. Cross-origin
+	// sites cannot read the response: no CORS headers are sent.
+	mux.HandleFunc("/api/csrf-token", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Metodo non consentito", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"csrf_token": csrfTokenValue()})
+	})
+
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Metodo non consentito", http.StatusMethodNotAllowed)
+			return
+		}
 		syncStateMu.RLock()
 		tStr := lastSyncTime.Format("15:04:05")
 		if lastSyncTime.IsZero() {
@@ -1820,6 +2285,27 @@ func main() {
 		}
 		affected, _ := res.RowsAffected()
 		log.Printf("[DB] mark-unread group=%s rows=%d", group, affected)
+		http.Redirect(w, r, "/?group="+url.QueryEscape(group), http.StatusSeeOther)
+	})
+
+	mux.HandleFunc("/sync", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		group := strings.TrimSpace(r.FormValue("group"))
+		if err := validateGroupName(group); err != nil {
+			http.Redirect(w, r, "/?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+			return
+		}
+		if err := syncGroup(group); err != nil {
+			log.Printf("[SYNC] group=%s op=manual_refresh time=%s err=%v", group, time.Now().Format(time.RFC3339), err)
+			http.Redirect(w, r, "/?group="+url.QueryEscape(group)+"&err="+url.QueryEscape("Errore aggiornamento: "+err.Error()), http.StatusSeeOther)
+			return
+		}
+		syncStateMu.Lock()
+		lastSyncTime = time.Now()
+		syncStateMu.Unlock()
 		http.Redirect(w, r, "/?group="+url.QueryEscape(group), http.StatusSeeOther)
 	})
 
@@ -1900,9 +2386,7 @@ func main() {
 			entry = author
 		}
 		cfgWriteMu.Lock()
-		cfgMu.RLock()
-		updated := cfg
-		cfgMu.RUnlock()
+		updated := getConfig()
 		exists := false
 		for _, k := range updated.Killfile {
 			if strings.EqualFold(strings.TrimSpace(k), entry) {
@@ -1942,6 +2426,7 @@ func main() {
 		if err != nil || keepArticles < 0 {
 			keepArticles = 0
 		}
+		old := getConfig()
 		updated := Config{
 			NNTPServer:      strings.TrimSpace(r.FormValue("nntp_server")),
 			UseTLS:          r.FormValue("use_tls") == "1",
@@ -1956,12 +2441,40 @@ func main() {
 			KeepArticles:    keepArticles,
 			OpenBrowser:     r.FormValue("open_browser") == "1",
 			Killfile:        parseKillfileText(r.FormValue("killfile")),
+			LastGroup:       old.LastGroup,
+		}
+		// The saved password is never rendered back into the page: an
+		// empty field keeps it, the checkbox removes it.
+		if r.FormValue("clear_nntp_pass") == "1" {
+			updated.NNTPPass = ""
+		} else if updated.NNTPPass == "" {
+			updated.NNTPPass = old.NNTPPass
 		}
 		if updated.NNTPServer == "" || updated.DefaultFrom == "" || updated.DBPath == "" || updated.ListenAddr == "" {
 			http.Redirect(w, r, "/?config=1&err="+url.QueryEscape("Server, Mittente, DB e Indirizzo ascolto sono obbligatori"), http.StatusSeeOther)
 			return
 		}
+		for _, check := range []error{
+			validateNNTPUsername(updated.NNTPUser),
+			validateNNTPPassword(updated.NNTPPass),
+			validateNoCRLF("server NNTP", updated.NNTPServer),
+			validateNoCRLF("mittente", updated.DefaultFrom),
+			validateNoCRLF("percorso database", updated.DBPath),
+			validateListenAddr(updated.ListenAddr),
+		} {
+			if check != nil {
+				http.Redirect(w, r, "/?config=1&err="+url.QueryEscape(check.Error()), http.StatusSeeOther)
+				return
+			}
+		}
+		if strings.ContainsAny(updated.NNTPServer, " \t") {
+			http.Redirect(w, r, "/?config=1&err="+url.QueryEscape("Server NNTP non valido: niente spazi"), http.StatusSeeOther)
+			return
+		}
 		cfgWriteMu.Lock()
+		// Re-read LastGroup under the write mutex so a concurrent
+		// last-group save is not lost.
+		updated.LastGroup = getConfig().LastGroup
 		if err := saveConfig(configPath, updated); err != nil {
 			log.Printf("[CONFIG] op=save path=%s time=%s err=%v", configPath, time.Now().Format(time.RFC3339), err)
 			cfgWriteMu.Unlock()
@@ -1976,10 +2489,26 @@ func main() {
 			}
 			_, _ = db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
 		}
-		http.Redirect(w, r, "/?config=1&msg_ok="+url.QueryEscape("Configurazione salvata in config.json!"), http.StatusSeeOther)
+		msg := "Configurazione salvata in config.json!"
+		if updated.DBPath != old.DBPath || updated.ListenAddr != old.ListenAddr {
+			msg += " Riavvia nurigeul per applicare il nuovo percorso database e/o indirizzo di ascolto."
+		}
+		if !isLoopbackListenAddr(updated.ListenAddr) {
+			msg += " Attenzione: l'indirizzo di ascolto non è solo locale e l'interfaccia non ha autenticazione."
+		}
+		http.Redirect(w, r, "/?config=1&msg_ok="+url.QueryEscape(msg), http.StatusSeeOther)
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "Metodo non consentito", http.StatusMethodNotAllowed)
+			return
+		}
+		cfgSnap := getConfig()
 		groups := getSubscriptions()
 		groupParam := r.URL.Query().Get("group")
 		viewParam := r.URL.Query().Get("view")
@@ -1987,9 +2516,7 @@ func main() {
 		currentGroup := groupParam
 
 		if currentGroup == "" {
-			cfgMu.Lock()
-			lastGroup := strings.TrimSpace(cfg.LastGroup)
-			cfgMu.Unlock()
+			lastGroup := strings.TrimSpace(cfgSnap.LastGroup)
 			if lastGroup != "" {
 				for _, g := range groups {
 					if g.Name == lastGroup {
@@ -2002,26 +2529,21 @@ func main() {
 		if currentGroup == "" && len(groups) > 0 {
 			currentGroup = groups[0].Name
 		}
-		if currentGroup != "" {
-			cfgMu.Lock()
-			changed := cfg.LastGroup != currentGroup
-			if changed {
-				cfg.LastGroup = currentGroup
-			}
-			cfgMu.Unlock()
-			if changed {
-				go func(group string) {
-					cfgSaveMu.Lock()
-					defer cfgSaveMu.Unlock()
-					cfgMu.RLock()
-					snap := cfg
-					cfgMu.RUnlock()
-					snap.LastGroup = group
-					if err := saveConfig(configPath, snap); err != nil {
-						log.Printf("[CONFIG] op=last_group group=%s path=%s err=%v", group, configPath, err)
-					}
-				}(currentGroup)
-			}
+		if currentGroup != "" && cfgSnap.LastGroup != currentGroup {
+			go func(group string) {
+				cfgWriteMu.Lock()
+				defer cfgWriteMu.Unlock()
+				snap := getConfig()
+				if snap.LastGroup == group {
+					return
+				}
+				snap.LastGroup = group
+				if err := saveConfig(configPath, snap); err != nil {
+					log.Printf("[CONFIG] op=last_group group=%s path=%s err=%v", group, configPath, err)
+					return
+				}
+				setConfig(snap)
+			}(currentGroup)
 		}
 
 		syncStateMu.RLock()
@@ -2039,14 +2561,17 @@ func main() {
 			mobileView = "groups"
 		}
 
+		pageCfg := cfgSnap
+		pageCfg.NNTPPass = "" // never render the saved password back
 		data := PageData{
 			Groups:       groups,
 			CurrentGroup: currentGroup,
-			DefaultFrom:  cfg.DefaultFrom,
+			DefaultFrom:  cfgSnap.DefaultFrom,
 			ConfigMode:   configMode,
-			Config:       cfg,
-			KillfileText: strings.Join(cfg.Killfile, "\n"),
+			Config:       pageCfg,
+			KillfileText: strings.Join(cfgSnap.Killfile, "\n"),
 			Version:      appVersion,
+			CSRFToken:    csrfTokenValue(),
 			RepoURL:      appRepoURL,
 			SearchQuery:  searchQuery,
 			LastSyncTime: tStr,
@@ -2056,18 +2581,6 @@ func main() {
 		}
 
 		if currentGroup != "" {
-			if r.URL.Query().Get("sync") == "1" {
-				if err := syncGroup(currentGroup); err != nil {
-					log.Printf("[SYNC] group=%s op=manual_refresh time=%s err=%v", currentGroup, time.Now().Format(time.RFC3339), err)
-					data.Error = fmt.Sprintf("Errore aggiornamento: %v", err)
-				} else {
-					syncStateMu.Lock()
-					lastSyncTime = time.Now()
-					syncStateMu.Unlock()
-					data.LastSyncTime = lastSyncTime.Format("15:04:05")
-				}
-			}
-
 			if r.URL.Query().Get("compose") == "1" {
 				data.ComposeMode = true
 				data.MobileView = "content"
@@ -2092,9 +2605,7 @@ func main() {
 						data.Error = fmt.Sprintf("Errore lettura articolo: %v", err)
 					} else {
 						data.SelectedArticle = art
-						cfgMu.RLock()
-						killSnap := append([]string(nil), cfg.Killfile...)
-						cfgMu.RUnlock()
+						killSnap := append([]string(nil), cfgSnap.Killfile...)
 						data.SelectedKilled = isKilledAuthor(art.Author, killSnap)
 						data.Groups = getSubscriptions()
 						data.MobileView = "content"
@@ -2105,18 +2616,18 @@ func main() {
 			var rows *sql.Rows
 			var err error
 			if searchQuery != "" {
-				like := "%" + searchQuery + "%"
+				like := "%" + escapeLike(searchQuery) + "%"
 				if len([]rune(searchQuery)) >= 3 {
 					rows, err = db.Query(`
 						SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
 						FROM articles
-						WHERE group_name = ? AND (subject LIKE ? OR author LIKE ? OR COALESCE(body,'') LIKE ?)`,
+						WHERE group_name = ? AND (subject LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR COALESCE(body,'') LIKE ? ESCAPE '\\')`,
 						currentGroup, like, like, like)
 				} else {
 					rows, err = db.Query(`
 						SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
 						FROM articles
-						WHERE group_name = ? AND (subject LIKE ? OR author LIKE ?)`,
+						WHERE group_name = ? AND (subject LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')`,
 						currentGroup, like, like)
 				}
 			} else {
@@ -2125,9 +2636,7 @@ func main() {
 					FROM articles WHERE group_name = ?`, currentGroup)
 			}
 			if err == nil {
-				cfgMu.RLock()
-				killfile := append([]string(nil), cfg.Killfile...)
-				cfgMu.RUnlock()
+				killfile := append([]string(nil), cfgSnap.Killfile...)
 				var flat []Article
 				for rows.Next() {
 					var a Article
@@ -2139,7 +2648,7 @@ func main() {
 					log.Printf("[DB] Errore iterazione articoli %s: %v", currentGroup, err)
 				}
 				rows.Close()
-				data.Articles = markRepliesToMine(buildThreadedListWithKillfile(flat, killfile), cfg.DefaultFrom)
+				data.Articles = markRepliesToMine(buildThreadedListWithKillfile(flat, killfile), cfgSnap.DefaultFrom)
 			}
 		}
 
@@ -2148,16 +2657,24 @@ func main() {
 		}
 	})
 
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	startCfg := getConfig()
+	if err := validateListenAddr(startCfg.ListenAddr); err != nil {
+		fatalExit("Configurazione non valida: %v", err)
+	}
+	if !isLoopbackListenAddr(startCfg.ListenAddr) {
+		log.Printf("ATTENZIONE: nurigeul ascolta su %s, non solo in locale, e l'interfaccia web non ha autenticazione.", startCfg.ListenAddr)
+	}
+	ln, err := net.Listen("tcp", startCfg.ListenAddr)
 	if err != nil {
-		fatalExit("Impossibile avviare nurigeul su %s (porta già in uso?): %v", cfg.ListenAddr, err)
+		fatalExit("Impossibile avviare nurigeul su %s (porta già in uso?): %v", startCfg.ListenAddr, err)
 	}
 
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           securityHeaders(csrfProtect(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -2171,10 +2688,10 @@ func main() {
 		srv.Shutdown(shutdownCtx)
 	}()
 
-	targetURL := browserURLFromAddr(cfg.ListenAddr)
-	fmt.Printf("nurigeul (누리글) v%s avviato su %s (server NNTP: %s)\n", appVersion, targetURL, cfg.NNTPServer)
+	targetURL := browserURLFromAddr(startCfg.ListenAddr)
+	fmt.Printf("nurigeul (누리글) v%s avviato su %s (server NNTP: %s)\n", appVersion, targetURL, startCfg.NNTPServer)
 
-	if cfg.OpenBrowser {
+	if startCfg.OpenBrowser {
 		go func() {
 			time.Sleep(300 * time.Millisecond)
 			openSystemBrowser(targetURL)
