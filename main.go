@@ -61,7 +61,7 @@ import (
 const configPath = "config.json"
 
 var (
-	appVersion = "0.9.8"
+	appVersion = "0.9.9"
 	appRepoURL = "https://github.com/nocromodro/nurigeul.git"
 )
 
@@ -116,6 +116,9 @@ type PageData struct {
 	DefaultFrom     string
 	SearchQuery     string
 	Articles        []Article
+	ArticlesLimit   int
+	ArticlesHasMore bool
+	NextArticles    int
 	SelectedArticle *Article
 	SelectedKilled  bool
 	ComposeMode     bool
@@ -988,19 +991,26 @@ func subscribeGroup(group string) error {
 	conn.StartResponse(id)
 	_, _, err = conn.ReadResponse(211)
 	conn.EndResponse(id)
-	conn.Cmd("QUIT")
-	conn.Close()
-	nntpMu.Unlock()
-
 	if err != nil {
+		conn.Cmd("QUIT")
+		conn.Close()
+		nntpMu.Unlock()
 		return fmt.Errorf("il gruppo '%s' non esiste sul server (%v)", group, err)
 	}
 
 	if _, err = db.Exec("INSERT OR IGNORE INTO subscriptions (group_name) VALUES (?)", group); err != nil {
+		conn.Cmd("QUIT")
+		conn.Close()
+		nntpMu.Unlock()
 		return err
 	}
 
-	return syncGroup(group)
+	// Reuse the same connection for the first sync instead of dialing again.
+	err = syncGroupOnConn(conn, rawConn, group)
+	conn.Cmd("QUIT")
+	conn.Close()
+	nntpMu.Unlock()
+	return err
 }
 
 func syncGroup(group string) error {
@@ -1015,6 +1025,18 @@ func syncGroup(group string) error {
 		return err
 	}
 	defer conn.Close()
+	err = syncGroupOnConn(conn, rawConn, group)
+	conn.Cmd("QUIT")
+	return err
+}
+
+// syncGroupOnConn syncs one group over an already open NNTP connection,
+// so a full sync of every subscription needs a single connection and a
+// single authentication. The caller owns the connection and the lock.
+func syncGroupOnConn(conn *textproto.Conn, rawConn net.Conn, group string) error {
+	if err := validateGroupName(group); err != nil {
+		return err
+	}
 	bumpNNTPDeadline(rawConn)
 
 	id, err := conn.Cmd("GROUP %s", group)
@@ -1054,7 +1076,6 @@ func syncGroup(group string) error {
 	}
 
 	lines, err := fetchOverview(conn, rawConn, first, serverLast)
-	conn.Cmd("QUIT")
 	if err != nil {
 		return err
 	}
@@ -1091,10 +1112,21 @@ func syncGroup(group string) error {
 
 func syncAllGroups() {
 	groups := getSubscriptions()
-	for _, g := range groups {
-		if err := syncGroup(g.Name); err != nil {
-			log.Printf("[Background Sync] Errore su %s: %v", g.Name, err)
+	if len(groups) > 0 {
+		nntpMu.Lock()
+		conn, rawConn, err := dialNNTP()
+		if err != nil {
+			log.Printf("[Background Sync] Connessione NNTP fallita: %v", err)
+		} else {
+			for _, g := range groups {
+				if err := syncGroupOnConn(conn, rawConn, g.Name); err != nil {
+					log.Printf("[Background Sync] Errore su %s: %v", g.Name, err)
+				}
+			}
+			conn.Cmd("QUIT")
+			conn.Close()
 		}
+		nntpMu.Unlock()
 	}
 	syncStateMu.Lock()
 	lastSyncTime = time.Now()
@@ -1152,38 +1184,114 @@ func startBackgroundSync(ctx context.Context) {
 func getSubscriptions() []GroupInfo {
 	killfile := append([]string(nil), getConfig().Killfile...)
 
-	rows, err := db.Query(`
-		SELECT s.group_name, COALESCE(a.author, ''), a.read
-		FROM subscriptions s
-		LEFT JOIN articles a ON s.group_name = a.group_name
-		ORDER BY s.group_name ASC`)
+	rows, err := db.Query(`SELECT group_name FROM subscriptions ORDER BY group_name ASC`)
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
-
 	var groups []GroupInfo
 	indexByName := make(map[string]int)
 	for rows.Next() {
-		var name, author string
-		var read sql.NullInt64
-		if err := rows.Scan(&name, &author, &read); err != nil {
+		var name string
+		if err := rows.Scan(&name); err != nil {
 			continue
 		}
-		idx, ok := indexByName[name]
-		if !ok {
-			idx = len(groups)
-			indexByName[name] = idx
-			groups = append(groups, GroupInfo{Name: name})
-		}
-		if read.Valid && read.Int64 == 0 && !isKilledAuthor(author, killfile) {
-			groups[idx].UnreadCount++
-		}
+		indexByName[name] = len(groups)
+		groups = append(groups, GroupInfo{Name: name})
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		log.Printf("[DB] Errore iterazione sottoscrizioni: %v", err)
 	}
+
+	// Unread counts are aggregated by SQL per distinct author, so the
+	// killfile check runs once per author instead of once per article
+	// and no article rows are loaded just to count them.
+	counts, err := db.Query(`
+		SELECT group_name, COALESCE(author, ''), COUNT(*)
+		FROM articles
+		WHERE read = 0
+		GROUP BY group_name, author`)
+	if err != nil {
+		return groups
+	}
+	defer counts.Close()
+	for counts.Next() {
+		var name, author string
+		var n int
+		if err := counts.Scan(&name, &author, &n); err != nil {
+			continue
+		}
+		idx, ok := indexByName[name]
+		if ok && !isKilledAuthor(author, killfile) {
+			groups[idx].UnreadCount += n
+		}
+	}
+	if err := counts.Err(); err != nil {
+		log.Printf("[DB] Errore conteggio non letti: %v", err)
+	}
 	return groups
+}
+
+// articlePageSize is how many articles the thread list loads at once;
+// older ones are one click away instead of being loaded every time.
+const articlePageSize = 300
+
+// loadArticlePage returns the newest limit articles of a group (or the
+// newest limit search matches) in ascending number order, plus whether
+// older matching articles exist beyond the page.
+func loadArticlePage(group, searchQuery string, limit int) ([]Article, bool) {
+	if limit < 1 {
+		limit = articlePageSize
+	}
+	var rows *sql.Rows
+	var err error
+	if searchQuery != "" {
+		like := "%" + escapeLike(searchQuery) + "%"
+		if len([]rune(searchQuery)) >= 3 {
+			rows, err = db.Query(`
+				SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
+				FROM articles
+				WHERE group_name = ? AND (subject LIKE ? ESCAPE '\' OR author LIKE ? ESCAPE '\' OR COALESCE(body,'') LIKE ? ESCAPE '\')
+				ORDER BY number DESC LIMIT ?`,
+				group, like, like, like, limit+1)
+		} else {
+			rows, err = db.Query(`
+				SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
+				FROM articles
+				WHERE group_name = ? AND (subject LIKE ? ESCAPE '\' OR author LIKE ? ESCAPE '\')
+				ORDER BY number DESC LIMIT ?`,
+				group, like, like, limit+1)
+		}
+	} else {
+		rows, err = db.Query(`
+			SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
+			FROM articles WHERE group_name = ?
+			ORDER BY number DESC LIMIT ?`, group, limit+1)
+	}
+	if err != nil {
+		log.Printf("[DB] Errore caricamento articoli %s: %v", group, err)
+		return nil, false
+	}
+	defer rows.Close()
+	var flat []Article
+	for rows.Next() {
+		var a Article
+		if err := rows.Scan(&a.Number, &a.MessageID, &a.References, &a.Subject, &a.Author, &a.Date, &a.Read); err == nil {
+			flat = append(flat, a)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("[DB] Errore iterazione articoli %s: %v", group, err)
+	}
+	hasMore := len(flat) > limit
+	if hasMore {
+		flat = flat[:limit]
+	}
+	// Back to ascending order for threading and display.
+	for i, j := 0, len(flat)-1; i < j; i, j = i+1, j-1 {
+		flat[i], flat[j] = flat[j], flat[i]
+	}
+	return flat, hasMore
 }
 
 func buildThreadedList(flat []Article) []Article {
@@ -2015,6 +2123,11 @@ const htmlTemplate = `<!DOCTYPE html>
 			{{end}}
 		</div>
 		{{end}}
+		{{if .ArticlesHasMore}}
+		<div style="padding:12px;text-align:center;">
+			<a class="btn" href="/?group={{urlquery .CurrentGroup}}{{if .SearchQuery}}&q={{urlquery .SearchQuery}}{{end}}&show={{.NextArticles}}">Mostra messaggi più vecchi</a>
+		</div>
+		{{end}}
 	</div>
 
 	<div class="content-pane">
@@ -2797,43 +2910,21 @@ func main() {
 				}
 			}
 
-			var rows *sql.Rows
-			var err error
-			if searchQuery != "" {
-				like := "%" + escapeLike(searchQuery) + "%"
-				if len([]rune(searchQuery)) >= 3 {
-					rows, err = db.Query(`
-						SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
-						FROM articles
-						WHERE group_name = ? AND (subject LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR COALESCE(body,'') LIKE ? ESCAPE '\\')`,
-						currentGroup, like, like, like)
-				} else {
-					rows, err = db.Query(`
-						SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
-						FROM articles
-						WHERE group_name = ? AND (subject LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')`,
-						currentGroup, like, like)
+			limit := articlePageSize
+			if showParam := r.URL.Query().Get("show"); showParam != "" {
+				if n, err := strconv.Atoi(showParam); err == nil && n > limit {
+					limit = n
 				}
-			} else {
-				rows, err = db.Query(`
-					SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read 
-					FROM articles WHERE group_name = ?`, currentGroup)
 			}
-			if err == nil {
-				killfile := append([]string(nil), cfgSnap.Killfile...)
-				var flat []Article
-				for rows.Next() {
-					var a Article
-					if err := rows.Scan(&a.Number, &a.MessageID, &a.References, &a.Subject, &a.Author, &a.Date, &a.Read); err == nil {
-						flat = append(flat, a)
-					}
-				}
-				if err := rows.Err(); err != nil {
-					log.Printf("[DB] Errore iterazione articoli %s: %v", currentGroup, err)
-				}
-				rows.Close()
-				data.Articles = markRepliesToMine(buildThreadedListWithKillfile(flat, killfile), cfgSnap.fromHeader())
+			if limit > 10000 {
+				limit = 10000
 			}
+			flat, hasMore := loadArticlePage(currentGroup, searchQuery, limit)
+			killfile := append([]string(nil), cfgSnap.Killfile...)
+			data.Articles = markRepliesToMine(buildThreadedListWithKillfile(flat, killfile), cfgSnap.fromHeader())
+			data.ArticlesLimit = limit
+			data.ArticlesHasMore = hasMore
+			data.NextArticles = limit + articlePageSize
 		}
 
 		if err := tmpl.Execute(w, data); err != nil {

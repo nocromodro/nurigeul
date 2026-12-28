@@ -15,7 +15,9 @@ installazione: lo avvii e si apre nel browser su `http://127.0.0.1:8080`.
   (`TU`) e delle risposte ai propri messaggi
 - Killfile per nascondere gli autori indesiderati
 - Ricerca locale su oggetto, autore e corpo dei messaggi scaricati
-- Sincronizzazione automatica in background e conteggio dei non letti
+- Sincronizzazione automatica in background con una sola connessione
+  NNTP per tutti i gruppi, conteggio dei non letti e lista thread
+  caricata a pagine con pulsante per i messaggi più vecchi
 - Layout responsive: tre colonne su schermi grandi, colonne ridotte con
   nomi dei gruppi abbreviati sotto il Full HD, pannello singolo su mobile,
   lista gruppi collassabile
@@ -82,7 +84,7 @@ go test ./...
 
 Il codice è in un unico `main.go` (interfaccia web incorporata nel
 binario), con i test in `main_test.go`, `fixes_test.go`,
-`responsive_test.go`, `csrf_test.go` e `features_test.go`.
+`responsive_test.go`, `csrf_test.go`, `features_test.go` e `optimizations_test.go`.
 
 ## Licenza
 
