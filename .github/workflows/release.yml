@@ -25,6 +25,12 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-windows-amd64.exe .
           CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -mod=readonly -ldflags="-s -w -X main.appVersion=${VERSION}" -o dist/nurigeul-darwin-arm64 .
           cp config.example.json dist/
+          chmod +x dist/nurigeul-linux-amd64 dist/nurigeul-linux-arm64 dist/nurigeul-darwin-arm64
+          tar -czf "dist/nurigeul-${VERSION}-linux-amd64.tar.gz" -C dist nurigeul-linux-amd64 config.example.json
+          tar -czf "dist/nurigeul-${VERSION}-linux-arm64.tar.gz" -C dist nurigeul-linux-arm64 config.example.json
+          tar -czf "dist/nurigeul-${VERSION}-darwin-arm64.tar.gz" -C dist nurigeul-darwin-arm64 config.example.json
+          (cd dist && zip -q "nurigeul-${VERSION}-windows-amd64.zip" nurigeul-windows-amd64.exe config.example.json)
+          rm dist/nurigeul-linux-amd64 dist/nurigeul-linux-arm64 dist/nurigeul-darwin-arm64 dist/nurigeul-windows-amd64.exe
       - name: Attach binaries to the release
         env:
           GH_TOKEN: ${{ github.token }}
