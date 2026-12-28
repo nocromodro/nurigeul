@@ -61,7 +61,7 @@ import (
 const configPath = "config.json"
 
 var (
-	appVersion = "0.9.7"
+	appVersion = "0.9.8"
 	appRepoURL = "https://github.com/nocromodro/nurigeul.git"
 )
 
@@ -70,10 +70,14 @@ func appUserAgent() string {
 }
 
 type Config struct {
-	NNTPServer      string   `json:"nntp_server"`
-	UseTLS          bool     `json:"use_tls"`
-	NNTPUser        string   `json:"nntp_user"`
-	NNTPPass        string   `json:"nntp_pass"`
+	NNTPServer   string `json:"nntp_server"`
+	UseTLS       bool   `json:"use_tls"`
+	NNTPUser     string `json:"nntp_user"`
+	NNTPPass     string `json:"nntp_pass"`
+	DefaultName  string `json:"default_name,omitempty"`
+	DefaultEmail string `json:"default_email,omitempty"`
+	// DefaultFrom is the composed "Name <email>" form, kept in sync for
+	// compatibility with older config files and versions.
 	DefaultFrom     string   `json:"default_from"`
 	Signature       string   `json:"signature"`
 	DBPath          string   `json:"db_path"`
@@ -157,10 +161,12 @@ func fatalExit(format string, args ...any) {
 
 func loadConfig(path string) Config {
 	defaultCfg := Config{
-		NNTPServer:      "news.nurigeul.invalid:119",
-		UseTLS:          false,
-		NNTPUser:        "",
-		NNTPPass:        "",
+		NNTPServer: "news.nurigeul.invalid:119",
+		UseTLS:     false,
+		NNTPUser:   "",
+		NNTPPass:   "",
+		// Name/email start empty so that an old config file with only
+		// default_from migrates from it; normalizeIdentity fills them.
 		DefaultFrom:     "Utente nurigeul <utente@example.com>",
 		Signature:       "",
 		DBPath:          "nurigeul.db",
@@ -174,6 +180,7 @@ func loadConfig(path string) Config {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			normalizeIdentity(&defaultCfg)
 			raw, _ := json.MarshalIndent(defaultCfg, "", "  ")
 			if writeErr := os.WriteFile(path, raw, 0600); writeErr == nil {
 				log.Printf("Creato file di configurazione predefinito: %s", path)
@@ -204,7 +211,87 @@ func loadConfig(path string) Config {
 	if strings.TrimSpace(defaultCfg.ListenAddr) == "" {
 		defaultCfg.ListenAddr = "127.0.0.1:8080"
 	}
+	normalizeIdentity(&defaultCfg)
 	return defaultCfg
+}
+
+// parseFromIdentity splits a From value such as "Nome <nome@example.com>"
+// into display name and email address. Either part may be empty.
+func parseFromIdentity(from string) (name, email string) {
+	from = strings.TrimSpace(from)
+	email = extractEmailAddr(from)
+	if idx := strings.IndexByte(from, '<'); idx >= 0 {
+		name = strings.Trim(strings.TrimSpace(from[:idx]), `"`)
+		return name, email
+	}
+	if email != "" {
+		return "", email
+	}
+	return from, ""
+}
+
+// composeFrom builds the From header value from separate name and email.
+func composeFrom(name, email string) string {
+	name = strings.TrimSpace(name)
+	email = strings.TrimSpace(email)
+	switch {
+	case name != "" && email != "":
+		return name + " <" + email + ">"
+	case email != "":
+		return email
+	default:
+		return name
+	}
+}
+
+// identity returns the configured display name and email, deriving them
+// from the legacy default_from field when the separate fields are empty.
+func (c Config) identity() (name, email string) {
+	name = strings.TrimSpace(c.DefaultName)
+	email = strings.TrimSpace(c.DefaultEmail)
+	if name == "" || email == "" {
+		legacyName, legacyEmail := parseFromIdentity(c.DefaultFrom)
+		if name == "" {
+			name = legacyName
+		}
+		if email == "" {
+			email = legacyEmail
+		}
+	}
+	return name, email
+}
+
+// fromHeader returns the composed From value for composing and for
+// recognising the user's own messages.
+func (c Config) fromHeader() string {
+	name, email := c.identity()
+	if composed := composeFrom(name, email); composed != "" {
+		return composed
+	}
+	return strings.TrimSpace(c.DefaultFrom)
+}
+
+// normalizeIdentity keeps default_name, default_email and the composed
+// default_from in sync, migrating old config files on load.
+func normalizeIdentity(c *Config) {
+	name, email := c.identity()
+	c.DefaultName = name
+	c.DefaultEmail = email
+	c.DefaultFrom = composeFrom(name, email)
+}
+
+func validateEmail(email string) error {
+	if email == "" {
+		return fmt.Errorf("email obbligatoria")
+	}
+	if strings.ContainsAny(email, " \t\r\n<>\"") || strings.Count(email, "@") != 1 {
+		return fmt.Errorf("email non valida: %q", email)
+	}
+	local, domain, _ := strings.Cut(email, "@")
+	if local == "" || domain == "" {
+		return fmt.Errorf("email non valida: %q", email)
+	}
+	return nil
 }
 
 func getConfig() Config {
@@ -585,8 +672,31 @@ func generateMessageID() string {
 	return fmt.Sprintf("<%d.%s@nurigeul.local>", time.Now().UnixNano(), hex.EncodeToString(b))
 }
 
+// stripSignature removes the signature from a message body: everything
+// from the standard signature delimiter line ("-- " or "--", possibly
+// already quoted with ">") onwards. Without a delimiter the text is
+// returned unchanged.
+func stripSignature(text string) string {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimRight(line, " \t")
+		unquoted := trimmed
+		for strings.HasPrefix(unquoted, ">") {
+			unquoted = strings.TrimPrefix(strings.TrimPrefix(unquoted, ">"), " ")
+		}
+		if unquoted == "--" {
+			return strings.TrimRight(strings.Join(lines[:i], "\n"), " \t\n")
+		}
+	}
+	return strings.TrimSpace(text)
+}
+
 func quoteText(text string) string {
-	lines := strings.Split(strings.TrimSpace(text), "\n")
+	body := stripSignature(text)
+	if body == "" {
+		return "\n"
+	}
+	lines := strings.Split(body, "\n")
 	for i, line := range lines {
 		lines[i] = "> " + line
 	}
@@ -1577,12 +1687,56 @@ func shortGroupName(name string) string {
 	return strings.Join(parts, ".")
 }
 
+var reURL = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>"']+`)
+
+// renderBodyHTML escapes a message body for display and turns URLs into
+// clickable links. Only http://, https:// and www. addresses are
+// linkified; everything else stays plain escaped text, so a hostile
+// article cannot inject markup.
+func renderBodyHTML(text string) template.HTML {
+	var b strings.Builder
+	last := 0
+	for _, loc := range reURL.FindAllStringIndex(text, -1) {
+		raw := text[loc[0]:loc[1]]
+		// Trailing punctuation usually belongs to the sentence, not
+		// the URL: "vedi https://example.com." or "(https://x.it)".
+		trimmed := strings.TrimRight(raw, ".,;:!?")
+		for len(trimmed) > 0 {
+			lastChar := trimmed[len(trimmed)-1]
+			if (lastChar == ')' && strings.Count(trimmed, "(") < strings.Count(trimmed, ")")) ||
+				(lastChar == ']' && strings.Count(trimmed, "[") < strings.Count(trimmed, "]")) ||
+				(lastChar == '}' && strings.Count(trimmed, "{") < strings.Count(trimmed, "}")) {
+				trimmed = trimmed[:len(trimmed)-1]
+				continue
+			}
+			break
+		}
+		if trimmed == "" || strings.EqualFold(trimmed, "www.") {
+			continue
+		}
+		href := trimmed
+		if strings.HasPrefix(strings.ToLower(trimmed), "www.") {
+			href = "https://" + trimmed
+		}
+		b.WriteString(html.EscapeString(text[last:loc[0]]))
+		b.WriteString(`<a href="`)
+		b.WriteString(html.EscapeString(href))
+		b.WriteString(`" target="_blank" rel="noopener noreferrer">`)
+		b.WriteString(html.EscapeString(trimmed))
+		b.WriteString(`</a>`)
+		last = loc[0] + len(trimmed)
+	}
+	b.WriteString(html.EscapeString(text[last:]))
+	return template.HTML(b.String())
+}
+
 var templateFuncs = template.FuncMap{
 	"add":        func(a, b int) int { return a + b },
 	"hasPrefix":  strings.HasPrefix,
 	"indent":     func(depth int) int { return 15 + (depth * 18) },
 	"isMine":     isMineAuthor,
 	"shortGroup": shortGroupName,
+	"renderBody": renderBodyHTML,
 }
 
 const htmlTemplate = `<!DOCTYPE html>
@@ -1702,6 +1856,7 @@ const htmlTemplate = `<!DOCTYPE html>
 		.btn-kill:hover:not(:disabled) { background: #8f1d1d; border-color: #5c1010; color: #ffffff; }
 		.btn-kill.killed, .btn-kill:disabled { background: #5c1010; border-color: #3d0909; color: #f3c6c6; opacity: 0.75; cursor: default; }
 		.msg-header h2 { margin: 0 0 8px 0; font-size: 1.22em; color: var(--beos-title-dark); }
+		pre a { color: var(--beos-title); overflow-wrap: anywhere; }
 		pre { white-space: pre-wrap; word-wrap: break-word; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.91em; line-height: 1.55; color: var(--beos-ink); }
 		.alert { padding: 11px 14px; font-size: 0.9em; margin-bottom: 14px; border-radius: 2px; border: 1px solid var(--beos-border); }
 		.error { background: #fde8e8; color: var(--beos-danger); border-color: #d98282; }
@@ -1894,8 +2049,12 @@ const htmlTemplate = `<!DOCTYPE html>
 					Rimuovi la password salvata
 				</label>
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
-					Mittente predefinito (From)
-					<input type="text" name="default_from" value="{{.Config.DefaultFrom}}" required style="padding:8px;border:1px solid #d1d5db;border-radius:6px;">
+					Nome utente (mittente)
+					<input type="text" name="default_name" value="{{.Config.DefaultName}}" autocomplete="name" placeholder="es. Mario Rossi" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;">
+				</label>
+				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
+					Email (mittente)
+					<input type="text" name="default_email" value="{{.Config.DefaultEmail}}" autocomplete="email" inputmode="email" placeholder="es. mario@example.com" required style="padding:8px;border:1px solid #d1d5db;border-radius:6px;">
 				</label>
 				<label style="display:flex;flex-direction:column;gap:4px;font-weight:600;">
 					Firma (supporta più righe)
@@ -1996,7 +2155,7 @@ const htmlTemplate = `<!DOCTYPE html>
 				<div><strong>User-Agent:</strong> {{if .SelectedArticle.UserAgent}}{{.SelectedArticle.UserAgent}}{{else}}(non disponibile){{end}}</div>
 				{{if .SelectedArticle.References}}<div><strong>References:</strong> {{.SelectedArticle.References}}</div>{{end}}
 			</div>
-			<pre>{{.SelectedArticle.Body}}</pre>
+			<pre>{{renderBody .SelectedArticle.Body}}</pre>
 
 		{{else}}
 			<p style="color:#6b7280;">Benvenuto su <strong>nurigeul NNTP newsreader</strong>. Scegli un newsgroup nella colonna a sinistra o seleziona una discussione per leggerla.</p>
@@ -2448,6 +2607,8 @@ func main() {
 			UseTLS:          r.FormValue("use_tls") == "1",
 			NNTPUser:        strings.TrimSpace(r.FormValue("nntp_user")),
 			NNTPPass:        r.FormValue("nntp_pass"),
+			DefaultName:     strings.TrimSpace(r.FormValue("default_name")),
+			DefaultEmail:    strings.TrimSpace(r.FormValue("default_email")),
 			DefaultFrom:     strings.TrimSpace(r.FormValue("default_from")),
 			Signature:       r.FormValue("signature"),
 			DBPath:          strings.TrimSpace(r.FormValue("db_path")),
@@ -2466,15 +2627,22 @@ func main() {
 		} else if updated.NNTPPass == "" {
 			updated.NNTPPass = old.NNTPPass
 		}
-		if updated.NNTPServer == "" || updated.DefaultFrom == "" || updated.DBPath == "" || updated.ListenAddr == "" {
-			http.Redirect(w, r, "/?config=1&err="+url.QueryEscape("Server, Mittente, DB e Indirizzo ascolto sono obbligatori"), http.StatusSeeOther)
+		// Separate name/email fields; fall back to the legacy combined
+		// field when an old cached form is submitted.
+		if updated.DefaultName == "" && updated.DefaultEmail == "" && updated.DefaultFrom != "" {
+			updated.DefaultName, updated.DefaultEmail = parseFromIdentity(updated.DefaultFrom)
+		}
+		updated.DefaultFrom = composeFrom(updated.DefaultName, updated.DefaultEmail)
+		if updated.NNTPServer == "" || updated.DefaultEmail == "" || updated.DBPath == "" || updated.ListenAddr == "" {
+			http.Redirect(w, r, "/?config=1&err="+url.QueryEscape("Server, Email, DB e Indirizzo ascolto sono obbligatori"), http.StatusSeeOther)
 			return
 		}
 		for _, check := range []error{
 			validateNNTPUsername(updated.NNTPUser),
 			validateNNTPPassword(updated.NNTPPass),
 			validateNoCRLF("server NNTP", updated.NNTPServer),
-			validateNoCRLF("mittente", updated.DefaultFrom),
+			validateNoCRLF("nome utente", updated.DefaultName),
+			validateEmail(updated.DefaultEmail),
 			validateNoCRLF("percorso database", updated.DBPath),
 			validateListenAddr(updated.ListenAddr),
 		} {
@@ -2582,7 +2750,7 @@ func main() {
 		data := PageData{
 			Groups:       groups,
 			CurrentGroup: currentGroup,
-			DefaultFrom:  cfgSnap.DefaultFrom,
+			DefaultFrom:  cfgSnap.fromHeader(),
 			ConfigMode:   configMode,
 			Config:       pageCfg,
 			KillfileText: strings.Join(cfgSnap.Killfile, "\n"),
@@ -2664,7 +2832,7 @@ func main() {
 					log.Printf("[DB] Errore iterazione articoli %s: %v", currentGroup, err)
 				}
 				rows.Close()
-				data.Articles = markRepliesToMine(buildThreadedListWithKillfile(flat, killfile), cfgSnap.DefaultFrom)
+				data.Articles = markRepliesToMine(buildThreadedListWithKillfile(flat, killfile), cfgSnap.fromHeader())
 			}
 		}
 

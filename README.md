@@ -19,6 +19,8 @@ installazione: lo avvii e si apre nel browser su `http://127.0.0.1:8080`.
 - Layout responsive: tre colonne su schermi grandi, colonne ridotte con
   nomi dei gruppi abbreviati sotto il Full HD, pannello singolo su mobile,
   lista gruppi collassabile
+- URL cliccabili nel corpo dei messaggi, firma tagliata automaticamente
+  quando rispondi, nome utente ed email configurabili separatamente
 - Protezione CSRF sui moduli web e avviso se l'interfaccia viene esposta
   oltre la rete locale
 
@@ -49,7 +51,8 @@ creata/aggiornata dalla pagina ⚙. I campi principali:
 | `nntp_server` | Server NNTP, es. `news.example.org:563` |
 | `use_tls` | Connessione TLS (di solito con la porta 563) |
 | `nntp_user` / `nntp_pass` | Credenziali, se il server le richiede |
-| `default_from` | Mittente dei messaggi, es. `Nome <nome@example.com>` |
+| `default_name` | Nome utente del mittente, es. `Mario Rossi` |
+| `default_email` | Email del mittente, es. `mario@example.com` |
 | `signature` | Firma aggiunta in fondo ai messaggi |
 | `listen_addr` | Indirizzo dell'interfaccia web, default `127.0.0.1:8080` |
 | `sync_interval_sec` | Intervallo di sincronizzazione automatica |
@@ -79,7 +82,7 @@ go test ./...
 
 Il codice è in un unico `main.go` (interfaccia web incorporata nel
 binario), con i test in `main_test.go`, `fixes_test.go`,
-`responsive_test.go` e `csrf_test.go`.
+`responsive_test.go`, `csrf_test.go` e `features_test.go`.
 
 ## Licenza
 
