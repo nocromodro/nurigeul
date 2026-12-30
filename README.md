@@ -77,7 +77,7 @@ personali: non condividerli e non committarli (sono già in `.gitignore`).
 ## Compilazione
 
 - **Linux / macOS / Raspberry Pi:** `./build.sh` genera in `dist/` gli
-  eseguibili per Linux amd64/arm64, Windows amd64 e macOS arm64/amd64
+  eseguibili per Linux amd64/arm64/armv7 (Raspberry Pi 2), Windows amd64 e macOS arm64/amd64
 - **Windows:** doppio clic su `build.bat`
 
 ## Sviluppo
