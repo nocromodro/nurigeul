@@ -6,6 +6,8 @@ sincronizzazione automatica in background. Un singolo eseguibile, nessuna
 installazione: lo avvii e si apre nel browser su `http://127.0.0.1:8080`.
 
 
+![Screenshot di nurigeul](screenshot.png)
+
 ## Funzioni
 
 - Lettura e invio su server NNTP, con TLS (porta 563), STARTTLS sulla 119 o in chiaro,
