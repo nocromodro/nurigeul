@@ -576,6 +576,7 @@ func main() {
 			CSRFToken:    csrfTokenValue(),
 			RepoURL:      appRepoURL,
 			SearchQuery:  searchQuery,
+			UnreadOnly:   r.URL.Query().Get("unread") == "1",
 			LastSyncTime: tStr,
 			SyncResults:  getSyncResults(),
 			MobileView:   mobileView,
@@ -625,7 +626,7 @@ func main() {
 			if limit > 10000 {
 				limit = 10000
 			}
-			flat, hasMore := loadArticlePage(currentGroup, searchQuery, limit)
+			flat, hasMore := loadArticlePage(currentGroup, searchQuery, limit, data.UnreadOnly)
 			killfile := append([]string(nil), cfgSnap.Killfile...)
 			data.Articles = markRepliesToMine(buildThreadedListWithKillfile(flat, killfile), cfgSnap.fromHeader())
 			data.ArticlesLimit = limit

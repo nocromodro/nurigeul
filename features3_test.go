@@ -54,3 +54,17 @@ func TestHighlightTermsUnicodeNoPanic(t *testing.T) {
 		_ = highlightTerms(c[0], c[1])
 	}
 }
+
+func TestLoadArticlePageUnreadOnly(t *testing.T) {
+	setupTestDB(t, Config{})
+	ins := `INSERT INTO articles(group_name, number, subject, author, date, message_id, references_hdr, read) VALUES ('it.test', ?, 's', 'a', 'd', ?, '', ?)`
+	for i, read := range []int{1, 0, 1, 0} {
+		if _, err := db.Exec(ins, i+1, string(rune('a'+i)), read); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, _ := loadArticlePage("it.test", "", 10, true)
+	if len(page) != 2 || page[0].Number != 2 || page[1].Number != 4 {
+		t.Fatalf("unread page = %+v, want numbers 2 and 4", page)
+	}
+}

@@ -51,12 +51,12 @@ func TestFTSSearchBodyPrefixAndDiacritics(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Diacritic-insensitive subject search.
-	page, _ := loadArticlePage("misc.test", "caffe", 10)
+	page, _ := loadArticlePage("misc.test", "caffe", 10, false)
 	if len(page) != 1 || page[0].Number != 1 {
 		t.Fatalf("caffe search = %+v", page)
 	}
 	// Prefix search on the body, indexed through the update trigger.
-	page, _ = loadArticlePage("misc.test", "astron", 10)
+	page, _ = loadArticlePage("misc.test", "astron", 10, false)
 	if len(page) != 1 || page[0].Number != 2 {
 		t.Fatalf("astron search = %+v", page)
 	}
@@ -64,7 +64,7 @@ func TestFTSSearchBodyPrefixAndDiacritics(t *testing.T) {
 	if _, err := db.Exec(`DELETE FROM articles WHERE number = 2`); err != nil {
 		t.Fatal(err)
 	}
-	page, _ = loadArticlePage("misc.test", "astronavi", 10)
+	page, _ = loadArticlePage("misc.test", "astronavi", 10, false)
 	if len(page) != 0 {
 		t.Fatalf("after delete search = %+v", page)
 	}

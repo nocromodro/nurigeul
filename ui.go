@@ -415,6 +415,7 @@ const htmlTemplate = `<!DOCTYPE html>
 					<input type="hidden" name="group" value="{{.CurrentGroup}}">
 					<button type="submit" class="btn" title="Segna tutti come non letti">↺ Non letti</button>
 				</form>
+				<a class="btn{{if .UnreadOnly}} btn-primary{{end}}" href="/?group={{urlquery .CurrentGroup}}{{if .SearchQuery}}&q={{urlquery .SearchQuery}}{{end}}{{if not .UnreadOnly}}&unread=1{{end}}" title="Mostra solo i messaggi non letti" aria-pressed="{{.UnreadOnly}}">● Non letti</a>
 				<button type="button" class="btn" id="collapse-all-threads" title="Collassa tutti i thread">▸ Tutti</button>
 				<button type="button" class="btn" id="expand-all-threads" title="Espandi tutti i thread">▾ Tutti</button>
 				<form method="POST" action="/sync" style="display:inline;margin:0;"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="group" value="{{.CurrentGroup}}"><button type="submit" class="btn" title="Sincronizza ora">↻</button></form>
@@ -427,7 +428,7 @@ const htmlTemplate = `<!DOCTYPE html>
 		</header>
 		{{if .CurrentGroup}}
 		<form class="search-bar" method="GET" action="/">
-			<input type="hidden" name="group" value="{{.CurrentGroup}}">
+			<input type="hidden" name="group" value="{{.CurrentGroup}}">{{if .UnreadOnly}}<input type="hidden" name="unread" value="1">{{end}}
 			<input type="text" id="search-input" name="q" value="{{.SearchQuery}}" placeholder="Cerca oggetto, autore o testo... ( / )">
 			<button type="submit">Cerca</button>
 			{{if .SearchQuery}}<a href="/?group={{.CurrentGroup}}">✕</a>{{end}}
@@ -461,7 +462,7 @@ const htmlTemplate = `<!DOCTYPE html>
 		{{end}}
 		{{if .ArticlesHasMore}}
 		<div style="padding:12px;text-align:center;">
-			<a class="btn" href="/?group={{urlquery .CurrentGroup}}{{if .SearchQuery}}&q={{urlquery .SearchQuery}}{{end}}&show={{.NextArticles}}">Mostra messaggi più vecchi</a>
+			<a class="btn" href="/?group={{urlquery .CurrentGroup}}{{if .SearchQuery}}&q={{urlquery .SearchQuery}}{{end}}{{if .UnreadOnly}}&unread=1{{end}}&show={{.NextArticles}}">Mostra messaggi più vecchi</a>
 		</div>
 		{{end}}
 	</div>

@@ -35,7 +35,7 @@ import (
 const configPath = "config.json"
 
 var (
-	appVersion = "0.9.9.74"
+	appVersion = "0.9.9.75"
 	appRepoURL = "https://github.com/nocromodro/nurigeul.git"
 )
 
@@ -96,6 +96,7 @@ type PageData struct {
 	CurrentGroup    string
 	DefaultFrom     string
 	SearchQuery     string
+	UnreadOnly      bool
 	Articles        []Article
 	ArticlesLimit   int
 	ArticlesHasMore bool
