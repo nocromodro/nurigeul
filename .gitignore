@@ -9,3 +9,6 @@ nurigeul-linux-arm64
 nurigeul-windows-amd64.exe
 nurigeul-darwin-arm64
 nurigeul.exe
+backup*.zip
+pid
+*.log

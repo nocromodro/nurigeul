@@ -5,7 +5,6 @@ SQLite locale, threading, ricerca locale, invio messaggi, killfile e
 sincronizzazione automatica in background. Un singolo eseguibile, nessuna
 installazione: lo avvii e si apre nel browser su `http://127.0.0.1:8080`.
 
-![Screenshot di nurigeul](Screenshot_20261223_184346.png)
 
 ## Funzioni
 
@@ -19,9 +18,19 @@ installazione: lo avvii e si apre nel browser su `http://127.0.0.1:8080`.
 - Sincronizzazione automatica in background con una sola connessione
   NNTP per tutti i gruppi, conteggio dei non letti e lista thread
   caricata a pagine con pulsante per i messaggi più vecchi
-- Layout responsive: tre colonne su schermi grandi, colonne ridotte con
-  nomi dei gruppi abbreviati sotto il Full HD, pannello singolo su mobile,
-  lista gruppi collassabile
+- Layout responsive e robusto al ridimensionamento: tre colonne su
+  schermi grandi, lista gruppi che si collassa da sola quando lo spazio
+  è poco, pannello singolo su mobile, titolo, About e configurazione
+  sempre visibili in alto a destra, almeno 80 caratteri per riga nella
+  finestra di composizione
+- Tema chiaro/scuro che segue il sistema, con interruttore manuale
+- Stato di sincronizzazione per gruppo, con l'errore esatto se un
+  gruppo fallisce; badge nel titolo della scheda con non letti e
+  risposte ai propri messaggi
+- Segna un intero thread come letto con un clic, termini evidenziati
+  nei risultati di ricerca
+- Backup e ripristino di configurazione e database con un clic dalla
+  pagina di configurazione
 - URL cliccabili nel corpo dei messaggi, firma tagliata automaticamente
   quando rispondi, nome utente ed email configurabili separatamente
 - Bozze salvate automaticamente nel browser e scorciatoie da
