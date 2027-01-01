@@ -98,9 +98,11 @@ go vet ./...
 go test ./...
 ```
 
-Il codice è in un unico `main.go` (interfaccia web incorporata nel
-binario), con i test in `main_test.go`, `fixes_test.go`,
-`responsive_test.go`, `csrf_test.go`, `features_test.go` e `optimizations_test.go` e `features2_test.go`.
+Il codice è diviso per area: `main.go` (avvio e gestori HTTP),
+`ui.go` (interfaccia web incorporata nel binario), `nntp.go`
+(protocollo e sincronizzazione), `db.go` (SQLite e ricerca),
+`config.go` (configurazione) e `security.go` (validazione e CSRF),
+con i test nei file `*_test.go`.
 
 ## Licenza
 
