@@ -35,7 +35,7 @@ import (
 const configPath = "config.json"
 
 var (
-	appVersion = "0.9.9.75"
+	appVersion = "0.9.9.76"
 	appRepoURL = "https://github.com/nocromodro/nurigeul.git"
 )
 

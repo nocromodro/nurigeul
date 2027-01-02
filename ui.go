@@ -302,7 +302,7 @@ const htmlTemplate = `<!DOCTYPE html>
 		/* Composizione: almeno 80 caratteri per riga. In monospace un
 		   carattere e largo circa 0.6em, quindi 80 caratteri = 48em:
 		   il font scala con la larghezza del pannello (100cqw). */
-		#compose-form textarea[name="body"] { font-size: clamp(11px, calc((100cqw - 64px) / 48), 16px); line-height: 1.45; }
+		#compose-form textarea[name="body"] { font-size: clamp(11px, calc((100cqw - 64px) / 48), 16px); line-height: 1.45; height: clamp(240px, calc(100vh - 400px), 560px); }
 
 
 		/* Schermi sotto il Full HD: colonne piu strette, nomi abbreviati. */
