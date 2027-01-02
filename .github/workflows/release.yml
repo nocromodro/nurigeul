@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to rebuild, e.g. 0.9.9.76 (without v)"
+        required: true
 
 permissions:
   contents: write
@@ -18,7 +23,8 @@ jobs:
           go-version-file: go.mod
       - name: Build binaries
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ inputs.version }}"
+          [ -n "$VERSION" ] || VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist
           CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -mod=readonly -ldflags="-s -w -buildid= -X main.appVersion=${VERSION}" -o dist/nurigeul-linux-amd64 .
           CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -mod=readonly -ldflags="-s -w -buildid= -X main.appVersion=${VERSION}" -o dist/nurigeul-linux-arm64 .
@@ -44,5 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "nurigeul $GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          TAG="v${{ inputs.version }}"
+          [ "$TAG" != "v" ] || TAG="$GITHUB_REF_NAME"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "nurigeul $TAG" --generate-notes
+          gh release upload "$TAG" dist/* --clobber
