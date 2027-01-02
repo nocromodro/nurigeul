@@ -626,7 +626,11 @@ func main() {
 			if limit > 10000 {
 				limit = 10000
 			}
-			flat, hasMore := loadArticlePage(currentGroup, searchQuery, limit, data.UnreadOnly)
+			keepNumber := 0
+			if data.SelectedArticle != nil {
+				keepNumber = data.SelectedArticle.Number
+			}
+			flat, hasMore := loadArticlePage(currentGroup, searchQuery, limit, data.UnreadOnly, keepNumber)
 			killfile := append([]string(nil), cfgSnap.Killfile...)
 			data.Articles = markRepliesToMine(buildThreadedListWithKillfile(flat, killfile), cfgSnap.fromHeader())
 			data.ArticlesLimit = limit

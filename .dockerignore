@@ -1,0 +1,11 @@
+.git
+config.json
+*.db
+*.db-shm
+*.db-wal
+.nurigeul-csrf-token
+backup*.zip
+pid
+*.log
+dist/
+screenshot.png

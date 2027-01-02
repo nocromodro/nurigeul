@@ -251,7 +251,7 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-func loadArticlePage(group, searchQuery string, limit int, unreadOnly bool) ([]Article, bool) {
+func loadArticlePage(group, searchQuery string, limit int, unreadOnly bool, keepNumber int) ([]Article, bool) {
 	if limit < 1 {
 		limit = articlePageSize
 	}
@@ -263,9 +263,9 @@ func loadArticlePage(group, searchQuery string, limit int, unreadOnly bool) ([]A
 				SELECT a.number, COALESCE(a.message_id,''), COALESCE(a.references_hdr,''), a.subject, a.author, a.date, a.read
 				FROM articles_fts
 				JOIN articles a ON a.rowid = articles_fts.rowid
-				WHERE a.group_name = ? AND articles_fts MATCH ? AND (? = 0 OR a.read = 0)
+				WHERE a.group_name = ? AND articles_fts MATCH ? AND (? = 0 OR a.read = 0 OR a.number = ?)
 				ORDER BY a.number DESC LIMIT ?`,
-				group, match, boolToInt(unreadOnly), limit+1)
+				group, match, boolToInt(unreadOnly), keepNumber, limit+1)
 			if err != nil {
 				log.Printf("[DB] Ricerca full-text fallita (%v), ripiego su LIKE", err)
 				rows = nil
@@ -278,22 +278,22 @@ func loadArticlePage(group, searchQuery string, limit int, unreadOnly bool) ([]A
 			rows, err = db.Query(`
 				SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
 				FROM articles
-				WHERE group_name = ? AND (? = 0 OR read = 0) AND (subject LIKE ? ESCAPE '\' OR author LIKE ? ESCAPE '\' OR COALESCE(body,'') LIKE ? ESCAPE '\')
+				WHERE group_name = ? AND (? = 0 OR read = 0 OR number = ?) AND (subject LIKE ? ESCAPE '\' OR author LIKE ? ESCAPE '\' OR COALESCE(body,'') LIKE ? ESCAPE '\')
 				ORDER BY number DESC LIMIT ?`,
-				group, boolToInt(unreadOnly), like, like, like, limit+1)
+				group, boolToInt(unreadOnly), keepNumber, like, like, like, limit+1)
 		} else {
 			rows, err = db.Query(`
 				SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
 				FROM articles
-				WHERE group_name = ? AND (? = 0 OR read = 0) AND (subject LIKE ? ESCAPE '\' OR author LIKE ? ESCAPE '\')
+				WHERE group_name = ? AND (? = 0 OR read = 0 OR number = ?) AND (subject LIKE ? ESCAPE '\' OR author LIKE ? ESCAPE '\')
 				ORDER BY number DESC LIMIT ?`,
-				group, boolToInt(unreadOnly), like, like, limit+1)
+				group, boolToInt(unreadOnly), keepNumber, like, like, limit+1)
 		}
 	} else if rows == nil {
 		rows, err = db.Query(`
 			SELECT number, COALESCE(message_id,''), COALESCE(references_hdr,''), subject, author, date, read
-			FROM articles WHERE group_name = ? AND (? = 0 OR read = 0)
-			ORDER BY number DESC LIMIT ?`, group, boolToInt(unreadOnly), limit+1)
+			FROM articles WHERE group_name = ? AND (? = 0 OR read = 0 OR number = ?)
+			ORDER BY number DESC LIMIT ?`, group, boolToInt(unreadOnly), keepNumber, limit+1)
 	}
 	if err != nil {
 		log.Printf("[DB] Errore caricamento articoli %s: %v", group, err)

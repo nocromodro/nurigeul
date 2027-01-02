@@ -63,8 +63,22 @@ func TestLoadArticlePageUnreadOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	page, _ := loadArticlePage("it.test", "", 10, true)
+	page, _ := loadArticlePage("it.test", "", 10, true, 0)
 	if len(page) != 2 || page[0].Number != 2 || page[1].Number != 4 {
 		t.Fatalf("unread page = %+v, want numbers 2 and 4", page)
+	}
+}
+
+func TestLoadArticlePageUnreadKeepsSelected(t *testing.T) {
+	setupTestDB(t, Config{})
+	ins := `INSERT INTO articles(group_name, number, subject, author, date, message_id, references_hdr, read) VALUES ('it.test', ?, 's', 'a', 'd', ?, '', ?)`
+	for i, read := range []int{1, 0, 1} {
+		if _, err := db.Exec(ins, i+1, string(rune('x'+i)), read); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, _ := loadArticlePage("it.test", "", 10, true, 1)
+	if len(page) != 2 || page[0].Number != 1 || page[1].Number != 2 {
+		t.Fatalf("page = %+v, want selected 1 kept plus unread 2", page)
 	}
 }

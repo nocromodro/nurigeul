@@ -1,0 +1,19 @@
+services:
+  nurigeul:
+    build:
+      context: .
+      args:
+        VERSION: "0.9.9.76"
+    image: nurigeul:0.9.9.76
+    container_name: nurigeul
+    restart: unless-stopped
+    ports:
+      # Solo locale: l'interfaccia web non ha autenticazione.
+      # Per usarla da altri dispositivi della LAN cambia in
+      # "8080:8080" solo se la rete è fidata.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - nurigeul-data:/data
+
+volumes:
+  nurigeul-data:

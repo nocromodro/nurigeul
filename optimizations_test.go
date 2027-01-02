@@ -94,18 +94,18 @@ func TestLoadArticlePageLimitsToNewest(t *testing.T) {
 	for i := 1; i <= 10; i++ {
 		insertArticle(t, "misc.test", i, fmt.Sprintf("Oggetto %d", i), "Alice <a@test>", 0)
 	}
-	page, hasMore := loadArticlePage("misc.test", "", 3, false)
+	page, hasMore := loadArticlePage("misc.test", "", 3, false, 0)
 	if !hasMore {
 		t.Fatal("hasMore = false, want true")
 	}
 	if len(page) != 3 || page[0].Number != 8 || page[2].Number != 10 {
 		t.Fatalf("page = %+v, want numbers 8..10 ascending", page)
 	}
-	page, hasMore = loadArticlePage("misc.test", "", 20, false)
+	page, hasMore = loadArticlePage("misc.test", "", 20, false, 0)
 	if hasMore || len(page) != 10 || page[0].Number != 1 {
 		t.Fatalf("full page = %d articles hasMore=%v", len(page), hasMore)
 	}
-	page, hasMore = loadArticlePage("misc.test", "Oggetto 1", 5, false)
+	page, hasMore = loadArticlePage("misc.test", "Oggetto 1", 5, false, 0)
 	if hasMore || len(page) != 2 {
 		t.Fatalf("search page = %+v hasMore=%v, want 2 matches", page, hasMore)
 	}

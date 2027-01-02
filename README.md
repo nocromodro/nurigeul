@@ -58,6 +58,19 @@ avvio imposta server NNTP e mittente dalla pagina di configurazione
 (icona ⚙), oppure copia `config.example.json` in `config.json` e
 modificalo a mano prima di avviare.
 
+### Docker
+
+```bash
+docker compose up -d --build
+```
+
+Poi apri **http://127.0.0.1:8080**. Configurazione, database e token
+vivono nel volume `nurigeul-data`. La porta è pubblicata solo su
+`127.0.0.1` perché l'interfaccia web non ha autenticazione; per
+usarla da altri dispositivi della LAN modifica `docker-compose.yml`
+solo su rete fidata. L'immagine si compila anche per arm64 e armv7
+(Raspberry Pi / Orange Pi) con `docker buildx`.
+
 ## Configurazione
 
 La configurazione vive in `config.json` accanto all'eseguibile e viene

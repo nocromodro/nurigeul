@@ -453,7 +453,7 @@ const htmlTemplate = `<!DOCTYPE html>
 				<div class="meta">killfile • {{$art.Date}}</div>
 			</div>
 			{{else}}
-			<a class="item {{if gt $art.Depth 0}}reply{{end}} {{if isMine $art.Author $.DefaultFrom}}mine{{end}} {{if $art.ReplyToMine}}reply-to-mine{{end}} {{if $art.Read}}read{{end}} {{if and $.SelectedArticle (eq $art.Number $.SelectedArticle.Number)}}active{{end}}" href="/?group={{urlquery $.CurrentGroup}}&msg={{$art.Number}}">
+			<a class="item {{if gt $art.Depth 0}}reply{{end}} {{if isMine $art.Author $.DefaultFrom}}mine{{end}} {{if $art.ReplyToMine}}reply-to-mine{{end}} {{if $art.Read}}read{{end}} {{if and $.SelectedArticle (eq $art.Number $.SelectedArticle.Number)}}active{{end}}" href="/?group={{urlquery $.CurrentGroup}}&msg={{$art.Number}}{{if $.UnreadOnly}}&unread=1{{end}}{{if $.SearchQuery}}&q={{urlquery $.SearchQuery}}{{end}}">
 				<div class="subj">{{if gt $art.Depth 0}}↳ {{end}}{{highlight $art.Subject $.SearchQuery}}</div>
 				<div class="meta">{{$art.Author}}{{if isMine $art.Author $.DefaultFrom}}<span class="mine-badge">Tu</span>{{end}}{{if $art.ReplyToMine}}<span class="reply-mine-badge">↻ A te</span>{{end}} • {{$art.Date}}</div>
 			</a>
